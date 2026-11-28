@@ -220,12 +220,13 @@ class FileFetch(Protocol):
 
     `fetch(path, base)` takes the absolute path the agent saw, under `/tmp`, or under `/work` but not `/work/output`,
     and copies that regular file by the collection's rules (`copyout`) to `base/tmp/...` or `base/work/...`, returning
-    the copy's path, or None: before the collection or after the stop, for a path outside both, a file that is absent,
-    a link, a special file, a directory, a file with another link or too big, and a copy that holds the data-path token
-    (removed). Each call is one line of `base/fetched.jsonl`. It never raises for what the agent did; the harness's own
-    failure raises `InfraError` of kind `output_collection`, as a collection's does. No cell runs and nothing is added
-    to the sandbox: only the collection's own copy helper runs (with an image work disk, in the collection's one-shot
-    execs of the image), after every process of the agent's is gone, so the agent cannot observe it."""
+    the copy's path, or None: before the collection, while an `exec` runs or after the stop, for a path outside both or
+    one that holds the data-path token, a file that is absent, a link, a special file, a directory, a file with another
+    link or too big, and a copy that holds the token (removed). Each call is one line of `base/fetched.jsonl`, or the
+    fetch fails. It never raises for what the agent did; the harness's own failure raises `InfraError` of kind
+    `output_collection`, as a collection's does. No `exec` or `collect` begins while it runs. No cell runs and nothing
+    is added to the sandbox: only the collection's own copy helper runs (with an image work disk, in the collection's
+    one-shot execs of the image), after every process of the agent's is gone, so the agent cannot observe it."""
 
     def fetch(self, path: str, base: str | Path) -> Path | None: ...
 
