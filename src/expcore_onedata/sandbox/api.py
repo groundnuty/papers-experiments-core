@@ -223,8 +223,9 @@ class FileFetch(Protocol):
     the copy's path, or None: before the collection or after the stop, for a path outside both, a file that is absent,
     a link, a special file, a directory, a file with another link or too big, and a copy that holds the data-path token
     (removed). Each call is one line of `base/fetched.jsonl`. It never raises for what the agent did; the harness's own
-    failure raises `InfraError` of kind `output_collection`, as a collection's does. Nothing is mounted, written or run
-    in the sandbox, so the agent cannot observe it."""
+    failure raises `InfraError` of kind `output_collection`, as a collection's does. No cell runs and nothing is added
+    to the sandbox: only the collection's own copy helper runs (with an image work disk, in the collection's one-shot
+    execs of the image), after every process of the agent's is gone, so the agent cannot observe it."""
 
     def fetch(self, path: str, base: str | Path) -> Path | None: ...
 
