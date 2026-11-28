@@ -1368,8 +1368,8 @@ class DockerSandbox:
         (None), as `_frozen` reads it; one already paused is refused, never thawed; the fetch's pause must be shown in
         the cgroup, then one inspection gives the id, the init's pid and its running and paused state the copy is made
         with. After the copy an inspection must show it the same, still frozen; then it is thawed, and another must show
-        it the same and no longer paused. Anything else is the harness's failure (`SandboxError`); the caller removes the
-        copy."""
+        it the same and no longer paused, whatever the copy did (a refusal too). Anything else is the harness's failure
+        (`SandboxError`); the caller removes the copy."""
         before = self._fetch_state()
         if before is None or not before["running"]:
             if place == FETCH.TMP:
@@ -1382,6 +1382,7 @@ class DockerSandbox:
         if paused.returncode != 0:
             log.error("the agent's container was not paused for a fetch: %s", describe_stderr(paused.stderr))
             raise SandboxError("the agent's container could not be frozen before a file was fetched")
+        frozen: dict[str, Any] | None = None
         try:
             frozen = self._fetch_state() if self._cgroup_frozen(before["id"]) else None
             if frozen is None or (frozen["id"], frozen["running"], frozen["paused"]) != (before["id"], True, True):
@@ -1391,13 +1392,13 @@ class DockerSandbox:
             yield frozen
             if self._fetch_state() != frozen:
                 raise SandboxError("the agent's container changed while a file was fetched from it")
-        finally:
+        finally:  # on every way out, a refusal's too: what the fetch paused is thawed and shown so
             thawed = self.host.docker("unpause", self.names.agent, check=False, timeout=60)
             if thawed.returncode != 0:
                 log.error("the agent's container could not be thawed after a fetch: %s", describe_stderr(thawed.stderr))
                 raise SandboxError("the agent's container could not be thawed after a file was fetched")
-        if self._fetch_state() != {**frozen, "paused": False}:
-            raise SandboxError("the agent's container changed while a file was fetched")
+            if self._fetch_state() != {**(frozen or before), "paused": False}:
+                raise SandboxError("the agent's container is not as it was, thawed, after a file was fetched")
 
     def _fetch_state(self) -> dict[str, Any] | None:
         """The agent's container's id, init pid, and running and paused state, from one `docker inspect`; None when
