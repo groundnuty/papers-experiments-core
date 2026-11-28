@@ -201,7 +201,7 @@ def test_a_failed_copy_is_the_harness_s_failure_and_keeps_the_run(node, tmp_path
         def mismatch(*args, **kwargs):
             raise copyout.CopyMismatch("a copy out of the sandbox is not what was listed")
 
-        monkeypatch.setattr(copyout, "_copy", mismatch)
+        monkeypatch.setattr(FETCH, "_copy", mismatch)
         base = tmp_path / "fetched"
         with pytest.raises(InfraError) as failed:
             box.fetch("/tmp/result.json", base)
@@ -265,6 +265,87 @@ def test_no_cell_begins_while_a_fetch_runs_and_a_fetch_while_one_runs_is_refused
         assert outcome(tmp_path / "during") == f"refused:{FETCH.NOT_COLLECTED}"
         assert box.fetch("/tmp/result.json", tmp_path / "again") is None
     finally:
+        box.stop()
+
+
+def test_a_cell_that_runs_after_the_quiesce_and_ends_before_the_collection_voids_it(node, tmp_path):
+    """A cell that begins after the collection stopped the agent and ends before the collection does leaves the
+    collection void for a fetch."""
+    box = start(node, make_settings(tmp_path))
+    try:
+        (box.dir / "tmp" / "result.json").write_bytes(CONTENT)
+        copy_out = box.collection.run
+
+        def then_a_cell(dest, outputs):
+            result = copy_out(dest, outputs)
+            box.exec("print(1)", 30)
+            return result
+
+        box.collection.run = then_a_cell
+        box.collect(tmp_path / "evidence")
+        base = tmp_path / "fetched"
+        assert box.fetch("/tmp/result.json", base) is None
+        assert outcome(base) == f"refused:{FETCH.NOT_COLLECTED}"
+    finally:
+        box.stop()
+
+
+def test_a_collection_that_ends_while_another_runs_leaves_a_fetch_refused_until_the_last_ends(node, tmp_path):
+    box = start(node, make_settings(tmp_path))
+    try:
+        (box.dir / "tmp" / "result.json").write_bytes(CONTENT)
+        copy_out = box.collection.run
+        seen: list[object] = []
+
+        def overlapped(dest, outputs):
+            result = copy_out(dest, outputs)
+            if not seen:
+                seen.append("outer")
+                box.collect(tmp_path / "inner-evidence")  # begins and ends while this one runs
+                seen.append(box.fetch("/tmp/result.json", tmp_path / "during"))
+            return result
+
+        box.collection.run = overlapped
+        box.collect(tmp_path / "evidence")
+        assert seen == ["outer", None]
+        assert outcome(tmp_path / "during") == f"refused:{FETCH.NOT_COLLECTED}"
+        base = tmp_path / "fetched"
+        assert box.fetch("/tmp/result.json", base) == base / "tmp" / "result.json"
+    finally:
+        box.stop()
+
+
+def test_a_file_another_put_at_the_destination_is_never_replaced_or_removed(node, tmp_path, monkeypatch):
+    """With `work_disk = "image"` the copy is staged, then placed: a file another fetch put at the destination after
+    this fetch checked it is never replaced by the placing, nor removed when this fetch fails."""
+    box = start(node, make_settings(tmp_path, work_disk="image"))
+    try:
+
+        def leave(cell):
+            (cell.work_dir() / "notes").mkdir()
+            (cell.work_dir() / "notes" / "result.json").write_bytes(CONTENT)
+            return CmdResult(0, "")
+
+        node.cell_handler = leave
+        box.exec("leave()", 30)
+        box.collect(tmp_path / "evidence", ["output"])
+        base = tmp_path / "fetched"
+        theirs = base / "work" / "notes" / "result.json"
+        helper = workdisk.ImageCopyHost.copy_helper
+
+        def another_first(host, operation, request, timeout_s):
+            if operation == "copy" and not theirs.exists():
+                theirs.write_bytes(b"another fetch's copy\n")
+            return helper(host, operation, request, timeout_s)
+
+        monkeypatch.setattr(workdisk.ImageCopyHost, "copy_helper", another_first)
+        with pytest.raises(InfraError) as failed:
+            box.fetch("/work/notes/result.json", base)
+        assert failed.value.kind == "output_collection"
+        assert theirs.read_bytes() == b"another fetch's copy\n"
+        assert not (box.dir / "export").exists()
+    finally:
+        box.keep_evidence = False
         box.stop()
 
 
