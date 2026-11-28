@@ -88,6 +88,7 @@ from expcore_onedata.sandbox import (
     tokenfiles,
 )
 from expcore_onedata.sandbox import deadline as DL
+from expcore_onedata.sandbox import fetch as FETCH
 from expcore_onedata.sandbox import infradeath as ID
 from expcore_onedata.sandbox import readlog_channel as RL
 from expcore_onedata.sandbox import remount as RM
@@ -164,6 +165,8 @@ READ_ONLY_PROBE = (
 
 class DockerSandbox:
     """The `Sandbox` of the platform layer, over docker. Build it with `start`; stop it with `stop` (or `with`)."""
+
+    _collected = False  # a collection succeeded and no cell ran since: what `fetch` waits for
 
     def __init__(
         self,
@@ -1338,6 +1341,7 @@ class DockerSandbox:
         An exec not known to have completed, its program not delivered whole or its exit not recorded, that no timeout
         or kill explains, raises `completion.ExecIncomplete` (kind `sandbox`) naming why, a harness step's recorded
         first with its cause (O55): never a cell that ran and printed nothing."""
+        self._collected = False  # a cell after the collection voids it for a fetch
         self._refuse_if_ended()
         if self._cells is None or self._stopped:
             raise SandboxError("the sandbox is not running")
@@ -1786,6 +1790,7 @@ class DockerSandbox:
         cell's deadline stopped, or left with a process that outlived its kill, raises `InfraError("cell_unkillable")`
         (O34); after the mount's abort alone the outputs are collected as usual. A cell still running has its deadline
         settled first (`settle_deadline`), so none fires while the agent is frozen and its outputs are copied."""
+        self._collected = False
         self.settle_deadline()
         self._refuse_if_ended(unless=(DL.MOUNT_ABORTED,))
         try:
@@ -1793,10 +1798,52 @@ class DockerSandbox:
             if not CellRunner.quiet(state):
                 log.error("processes left before collection: %s", state)
                 raise SandboxError("the agent's processes could not be shown stopped before collection")
-            return self._collect(Path(dest_dir), outputs)
+            result = self._collect(Path(dest_dir), outputs)
+            self._collected = True
+            return result
         except BaseException:
             self.keep_evidence = True
             raise
+
+    def fetch(self, path: str, base: str | Path) -> Path | None:
+        """One file the agent left under /tmp, or under /work outside /work/output, copied to `base` after the
+        collection and before the stop (`fetch.py`); None when it cannot be, the reason in `base/fetched.jsonl`. The
+        copy is the collection's (`copyout`, as root, never following a link) with the agent's container frozen: from
+        the host's disk for /work, through the init's root for /tmp (`_fetch_copy`); never `docker cp`, nothing run in
+        the container. The harness's own failure raises `InfraError` of kind `output_collection` and keeps the run's
+        disks, as a failed collection does."""
+        with self._stop_lock:
+            try:
+                return FETCH.fetch(
+                    path, base, refused=FETCH.not_ready(self._collected, self._stopped), copy=self._fetch_copy,
+                    token=self.spec.token.reveal() if self.spec.token else "",
+                )  # fmt: skip
+            except Exception:
+                self.keep_evidence = True  # a source is never deleted after a failed copy
+                raise
+
+    def _fetch_copy(self, place: str, rel: str, dst: Path) -> bool:
+        """`fetch`'s copy of one file. /tmp is the container's own tmpfs, which the host reaches only through a process
+        of the container: the copy helper, as root, lists and copies `/proc/<init>/root/tmp`, the init's root in the
+        container's mount namespace, while the container is frozen. The init is shown the same before and after (the
+        container's id, pid and state, read by docker): a pid is never another process's while its own lives, and the
+        container's init does not end while the container runs, so the path named the agent's /tmp throughout."""
+        if place == FETCH.WORK:
+            with self._frozen():
+                return FETCH.copy_one(
+                    self.host, self.dir / "work", rel, dst, max_bytes=self.s.limits.work_disk_bytes, restore_locked=True
+                )
+        before = TD._inspect(self.host, self.names.agent, TD.WAITS)
+        if before is not None and before.get("unknown"):
+            raise SandboxError("the agent's container could not be inspected before its /tmp was copied")
+        if before is None or not before["running"]:
+            raise FETCH.Unavailable("the agent's container is not running: its /tmp is gone")
+        root = FETCH.PROC / str(before["pid"]) / "root" / FETCH.TMP
+        with self._frozen():
+            there = FETCH.copy_one(FETCH.BehindRoot(self.host), root, rel, dst, max_bytes=self.s.limits.tmp_bytes)
+        if TD._inspect(self.host, self.names.agent, TD.WAITS) != before:
+            raise SandboxError("the agent's container changed while its /tmp was copied")
+        return there
 
     def _collect(self, dest: Path, outputs: Sequence[str]) -> dict[str, Any]:
         for rel in outputs:
