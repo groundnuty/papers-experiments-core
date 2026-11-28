@@ -99,6 +99,16 @@
   lease ids, the sealed final's hash, the reason and the actor): the rule is `declared` when N is the run's own count
   and `waiver` when N is below it. Every lease row stays as it was. `--dry-run` decides every condition, again at its
   end, and writes nothing. A second call is refused (the run is no longer lost).
+- `recover-run LEDGER --run RUN_KEY --charged N --source SEALED_FINAL --reason TEXT --actor NAME --recollect LISTFILE
+  [--dry-run]`: the one way to put a `done` run back to `pending`, when the harness lost the result of the attempt that
+  counted it, so that the run is collected again. LISTFILE is a plain text file the operator gives, one run key per line
+  (a blank line and a line starting with `#` say nothing), read once (a regular file, never a link, at most 1 MiB,
+  UTF-8) and hashed, and the run must be one of its keys. The run is `done` and its latest lease is `counted` and ended
+  `done`; N is not below the run's charged count and not above it plus the number of its counted leases (and below
+  `max_attempts`); every other condition above holds as written. The change is the same, and the event's rule is
+  `recollect`: its `prior_lease_id` is the counted lease set aside, and it carries the list's SHA-256
+  (`recollect_list_sha256`). Every lease row, that lease included, stays as it was. Without `--recollect` a `done` run
+  is refused, as before.
 
 `status`, `raise-ceiling`, `set-cap`, `declare`, `pause`, `resume`, `drain` and `reopen-run` work on the ledger file
 under its own write lock and not the dispatcher's, so they run while a dispatcher holds the ledger, and the
@@ -463,7 +473,14 @@ def _reopen_run(args: argparse.Namespace) -> int:
 
 def _recover_run(args: argparse.Namespace) -> int:
     done = recover_in_file(
-        args.ledger, args.run, args.charged, args.source, args.reason, args.actor, dry_run=args.dry_run
+        args.ledger,
+        args.run,
+        args.charged,
+        args.source,
+        args.reason,
+        args.actor,
+        recollect=args.recollect,
+        dry_run=args.dry_run,
     )
     print(recovery_described(done))
     if done.event_seq is None:
@@ -610,8 +627,8 @@ def _parser() -> argparse.ArgumentParser:
     reopening.add_argument("--dry-run", action="store_true", help="decide every condition and write nothing")
     recovering = commands.add_parser(
         "recover-run",
-        help="put a lost run (infra_exhausted or harness_error) back to pending with a charged count, on a working "
-        "copy of a sealed final ledger",
+        help="put a lost run (infra_exhausted or harness_error; with --recollect, a done run whose result was lost) "
+        "back to pending with a charged count, on a working copy of a sealed final ledger",
     )
     recovering.add_argument("ledger", type=Path, help="the working copy of the ledger, never the sealed final")
     recovering.add_argument("--run", required=True, help="the run's key")
@@ -627,6 +644,14 @@ def _parser() -> argparse.ArgumentParser:
     )
     recovering.add_argument("--reason", required=True, help="why it is recovered, recorded")
     recovering.add_argument("--actor", required=True, help="who recovers it (an operator or an agent), recorded")
+    recovering.add_argument(
+        "--recollect",
+        type=Path,
+        metavar="LISTFILE",
+        help="recover a DONE run whose counted attempt's result the harness lost, so it is collected again: a plain "
+        "text file, one run key per line (blank lines and lines starting with # ignored), that names the run; its "
+        "SHA-256 is recorded. Without it a done run is refused",
+    )
     recovering.add_argument("--dry-run", action="store_true", help="decide every condition and write nothing")
     return parser
 

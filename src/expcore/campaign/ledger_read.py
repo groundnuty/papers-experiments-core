@@ -12,7 +12,9 @@ their global sequence, and refuses a ledger whose tables say anything else:
 
 - `issue` makes a lease its run's latest, and lease ids rise with the sequence (the fencing token); `operator_recover`
   clears the run's latest lease (the run goes back to pending with none, as a run never leased) and must name, as its
-  `prior_lease_id`, the latest the events gave until then, and is refused for a run the events give as done;
+  `prior_lease_id`, the latest the events gave until then, and is refused for a run the events give as done, unless its
+  rule is `recollect` (an operator set aside the counted lease that ended the run done, `recoverrun`) and it names that
+  lease: the run is then not done, and its old counted completion stays in the history;
 - `report` counts exactly when its lease is its run's latest and the run is not done; any other is superseded;
 - `counted` and `superseded` settle a lease whose completion was read so; a `counted` completion that ended `done`
   makes its run done; `lost` settles a lease too, and a lease is settled once.
@@ -35,7 +37,7 @@ from pathlib import Path
 from typing import Any
 
 from expcore.campaign.elastic.config import LedgerConfig
-from expcore.campaign.elastic.records import HELD, RECOVER, Ceilings, Declaration, Settlement
+from expcore.campaign.elastic.records import HELD, RECOLLECT, RECOVER, Ceilings, Declaration, Settlement
 from expcore.campaign.elastic.schema import SCHEMA
 from expcore.campaign.elastic.views import LedgerViews
 from expcore.campaign.storecopy import StoreChanged, store_copy
@@ -229,6 +231,7 @@ class _Replay:
     def __init__(self, facts: LedgerFacts, where: object) -> None:
         self.facts, self.where = facts, where
         self.done: set[str] = set()
+        self.ended_by: dict[str, int] = {}  # the counted lease that made each done run done
         self.latest: dict[str, int | None] = {}
         self.verdicts: dict[int, str] = {}
         self.settled: dict[int, str] = {}
@@ -269,11 +272,12 @@ class _Replay:
             completion = self.facts.leases[lease_id].completion or {}
             if kind == "counted" and completion.get("state") == "done":
                 self.done.add(run)
+                self.ended_by[run] = lease_id
         elif kind == "lost":
             self.settled[lease_id] = "lost"
         elif kind == RECOVER:  # an operator put the run back to pending with no latest lease (`recoverrun`)
             if run in self.done:
-                raise self.refuse(event, f"recovers run {run}, which its events give as done")
+                self.recollect(event, run, detail)
             if detail.get("prior_lease_id") != self.latest.get(run):
                 raise self.refuse(
                     event,
@@ -281,6 +285,15 @@ class _Replay:
                     f"{self.latest.get(run)!r}",
                 )
             self.latest[run] = None
+
+    def recollect(self, event: Mapping[str, Any], run: str, detail: Mapping[str, Any]) -> None:
+        """A recovery of a run the events give as done is read only as a recollect (rule `recollect`) of the counted
+        lease that ended it: the run is not done afterwards, and the lease's counted completion stays in the history.
+        Any other recovery of a done run is refused. The caller then checks that the lease is also the run's latest."""
+        if detail.get("rule") != RECOLLECT or detail.get("prior_lease_id") != self.ended_by[run]:
+            raise self.refuse(event, f"recovers run {run}, which its events give as done")
+        self.done.discard(run)
+        del self.ended_by[run]
 
 
 def _replay(facts: LedgerFacts, events: list[Mapping[str, Any]], where: object) -> None:
