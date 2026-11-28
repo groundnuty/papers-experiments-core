@@ -5,8 +5,8 @@ which run in the agent's code tool) is the cell exec, `ApptainerSandbox.cell_arg
 carries the two read-only read-log binds. The other two builders run the harness's own fixed code and need none:
 
 * the startup probes (`ApptainerSandbox._probe_argv`): a certifi probe and a `cat` of a trust path;
-* the collection's copy execs (the `argv_of` of `workdisk.ImageCopyHost`, built in `Collection._image_outputs`): the
-  harness's own copy helper.
+* the collection's copy execs (the `argv_of` of `workdisk.ImageCopyHost`, built in `Collection.image_host`, which the
+  collection and a fetch use): the harness's own copy helper.
 
 Four tests do the work. The structural ones read the sources with `ast` (as `test_infrafacts.py`'s scanner does) and
 fail until a new exec builder, a second way to spell an exec, or a new feeder of a probe's command is classified here:
@@ -50,7 +50,7 @@ READLOG_TARGETS = (paths.SOCKET_DIR, paths.CLIENT_DIR)
 # place by the rule in the module's docstring (does it run the agent's code?), and say which way in the PR.
 CELL = f"{APPTAINER}sandbox.py::ApptainerSandbox.cell_argv"  # runs the agent's code: carries the read-log binds
 PROBE = f"{APPTAINER}sandbox.py::ApptainerSandbox._probe_argv"  # harness code only: no read-log bind
-COPY = f"{APPTAINER}collect.py::Collection._image_outputs.<lambda>"  # the copy helper: no read-log bind
+COPY = f"{APPTAINER}collect.py::Collection.image_host.<lambda>"  # the copy helper: no read-log bind
 PRIMITIVE = f"{APPTAINER}argv.py::exec_argv"  # the one place that spells `exec`; the three above call it
 SPAWNS = {  # every place that hands an argv to the node's `apptainer(...)`, and what it hands
     f"{APPTAINER}node.py::LocalNode.node_facts": "version, not an exec: `[*apptainer, '--version']`",
