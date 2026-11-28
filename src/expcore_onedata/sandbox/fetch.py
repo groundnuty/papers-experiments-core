@@ -252,7 +252,7 @@ def place(staged: Path, dst: Path, made: Made) -> None:
             raise SandboxError("a fetched copy was not placed whole")
 
 
-def fetch(
+def fetch_one(
     path: object,
     base: str | Path,
     *,
@@ -393,7 +393,7 @@ __all__ = [
     "Unavailable",
     "copy_one",
     "destination",
-    "fetch",
+    "fetch_one",
     "locate",
     "not_ready",
     "place",
