@@ -10,7 +10,7 @@ lease's `attempt_base` is that count, and nothing else.
 
 It is refused, writing nothing, unless all of these hold, decided in one transaction on the ledger's own write lock:
 
-1. the run exists and its state is `infra_exhausted` or `harness_error`;
+1. the run exists and its state is `infra_exhausted` or `harness_error` (`done` under the recollect rule, below);
 2. no lease of the run is in flight (`issued`, `sent`), `reported`, or `expired` with its holder not proven ended;
 2b. every lease of the run has a final count: one that is `counted`, `superseded`, `returned` or `cancelled` has; one
    that is `lost` has when its settle gave its charged attempts (a settlement whose `charged` is not NULL) or the ledger
@@ -61,6 +61,31 @@ kind reads the ledger as it did, but the merge's replay (`ledger_read`) reads th
 core that knows the kind: a reader of a core before this one accepts a recovered ledger once every recovered run has
 been issued again. The recovery is once: the run is `pending` afterwards, so a second call is refused by condition 1.
 With `dry_run` every condition is decided and nothing is written.
+
+**The recollect rule** (`recollect`, the CLI's `--recollect LISTFILE`) is the one case in which a `done` run is put back
+to pending. A run whose counted attempt ended `done` is complete, and a recovery never erases a completed run silently
+(the merge's replay refuses an `operator_recover` of one). It is the operator's to say that the harness lost the result
+of that attempt, so that the run can be collected again, by naming the run in a list file, which the verb reads once
+(`recollectlist`: a regular file, never a link, at most 1 MiB, UTF-8; its SHA-256 is recorded) and in which the run must
+be (condition 6). The conditions then differ in three places and hold as written in all the others (2 and 2b, the
+source of 4, 5 and the working copy of 4 among them):
+
+1. the run's state is `done`, and its latest lease (`runs.lease_id`) is a lease of it that is `counted` and whose
+   completion ended `done`: the attempt that counted;
+3. N is a whole number with 0 <= N < `max_attempts`, not below the run's charged count now and not above that count
+   plus the number of the run's `counted` leases: a recollect keeps the count (a successful attempt added none) or
+   counts the lost attempt too, and never lowers it; and the leases table has the column `charged_added`, which the
+   merge's replay recomputes the run's count from: a ledger made before the column is refused, as the replay could not
+   check the event the verb would write;
+6. the run is one of the keys of the list file.
+
+The change is the one above, and the event's rule is `recollect`: its detail is that of the other rules (its
+`prior_lease_id` is the counted lease that is set aside) with `recollect_list_sha256` added. Every lease row, including
+that lease, which stays `counted`, and every settlement stay as they were. The merge's replay accepts the event of a
+done run only with that rule and that lease, with the list's SHA-256, and with the charge the verb allowed (from the
+run's count then, which the replay recomputes, to that count plus the run's counted leases so far, below
+`max_attempts`); for every rule, it reads a run whose last event is a recovery as `pending` with the event's count.
+Without `recollect` a `done` run is refused as before (condition 1).
 """
 
 import hashlib
@@ -79,10 +104,11 @@ from typing import BinaryIO
 from expcore.campaign.elastic import awareness, schema
 from expcore.campaign.elastic.ceilings import text_of
 from expcore.campaign.elastic.config import LedgerConfig
-from expcore.campaign.elastic.records import RECOVER, RecoverRefused
+from expcore.campaign.elastic.recollectlist import RunList, read_run_list, require_run
+from expcore.campaign.elastic.records import RECOLLECT, RECOVER, RecoverRefused
 
 RECOVERABLE = ("infra_exhausted", "harness_error")
-DECLARED, WAIVER = "declared", "waiver"  # the rule: N is the run's own count, or below it
+DECLARED, WAIVER = "declared", "waiver"  # the rule: N is the run's own count, or below it (RECOLLECT: a done run)
 CHUNK = 1 << 20
 # reopen-run's query for a lease in flight or expired with its holder not proven ended, and a lease reported too: its
 # completion is read and its archive not yet verified, so its count may still be set
@@ -100,8 +126,8 @@ _UNSETTLED = (
 @dataclass(frozen=True)
 class Recovered:
     """What a recovery did, or with a dry run what it would do: the run, its prior state, charged count and latest
-    lease, its new charged count and the rule, its lease ids, the sealed final's SHA-256 and the event's number (None
-    for a dry run)."""
+    lease, its new charged count and the rule, its lease ids, the sealed final's SHA-256, the event's number (None for a
+    dry run) and, under the recollect rule, the list's SHA-256."""
 
     run_key: str
     prior_state: str
@@ -112,6 +138,7 @@ class Recovered:
     leases: tuple[int, ...]
     source_sha256: str
     event_seq: int | None
+    list_sha256: str | None = None  # the recollect list's SHA-256 under the recollect rule, else None
 
 
 @dataclass(frozen=True)
@@ -129,13 +156,14 @@ class Source:
 
 @dataclass(frozen=True)
 class _Facts:
-    """What the ledger says of the run, once conditions 1 to 3 hold (2b among them)."""
+    """What the ledger says of the run, once conditions 1 to 3 hold (2b among them), and the rule it is recovered by."""
 
     run_key: str
     prior_state: str
     prior_charged: int
     prior_lease_id: int | None
     leases: tuple[int, ...]
+    rule: str
 
 
 def refused(number: int | str, name: str, why: str) -> RecoverRefused:
@@ -143,13 +171,102 @@ def refused(number: int | str, name: str, why: str) -> RecoverRefused:
     return RecoverRefused(f"condition {number} ({name}): {why}")
 
 
-def _facts(db: sqlite3.Connection, config: LedgerConfig, run_key: str, charged: int) -> _Facts:
-    """Decide conditions 1, 2, 2b and 3 on the ledger as it is; raise `RecoverRefused` for the first that fails."""
+def _ended_state(completion: str | None) -> str | None:
+    """The state a lease's completion (its JSON) says the attempt ended in; None when it holds none or is not one."""
+    try:
+        found = json.loads(completion) if completion else None
+    except ValueError:
+        return None
+    return found.get("state") if isinstance(found, dict) else None
+
+
+def _refuse_unless_counted_done(db: sqlite3.Connection, run_key: str, lease_id: int | None) -> None:
+    """Condition 1 of the recollect rule: the run's latest lease is a lease of it that is `counted` and whose completion
+    ended `done`, the attempt that counted."""
+    lease = (
+        None
+        if lease_id is None
+        else db.execute("SELECT run_key, state, completion FROM leases WHERE id=?", (lease_id,)).fetchone()
+    )
+    if lease is None or lease["run_key"] != run_key:
+        raise refused(1, "the run", f"run {run_key} is done, but it has no latest lease of its own (lease {lease_id})")
+    ended = _ended_state(lease["completion"])
+    if lease["state"] != "counted" or ended != "done":
+        raise refused(
+            1,
+            "the run",
+            f"run {run_key} is done, but its latest lease {lease_id} is {lease['state']} and its completion ended "
+            f"{ended}: the lease to set aside is the counted one that ended the run done",
+        )
+
+
+def _the_run(db: sqlite3.Connection, run_key: str, recollect: bool) -> sqlite3.Row:
+    """Condition 1: the run, which is lost, or under the recollect rule done with its counted attempt as its latest."""
     run = db.execute("SELECT state, charged, lease_id FROM runs WHERE run_key=?", (run_key,)).fetchone()
     if run is None:
         raise refused(1, "the run", f"the ledger has no run {run_key}")
-    if run["state"] not in RECOVERABLE:
-        raise refused(1, "the run", f"run {run_key} is {run['state']}, not {' or '.join(RECOVERABLE)}")
+    if not recollect:
+        if run["state"] not in RECOVERABLE:
+            raise refused(1, "the run", f"run {run_key} is {run['state']}, not {' or '.join(RECOVERABLE)}")
+    elif run["state"] != "done":
+        raise refused(
+            1,
+            "the run",
+            f"run {run_key} is {run['state']}, not done: a recollect sets aside a done run's counted lease",
+        )
+    else:
+        _refuse_unless_counted_done(db, run_key, run["lease_id"])
+    return run
+
+
+def _refuse_a_count(config: LedgerConfig, run: sqlite3.Row, run_key: str, charged: int) -> None:
+    """Condition 3 for a run that is lost: N is below `max_attempts` and not above the run's count."""
+    if not 0 <= charged < config.max_attempts:
+        raise refused(
+            3,
+            "charged count",
+            f"{charged} is not a count from 0 to {config.max_attempts - 1}, below the ledger's max_attempts "
+            f"({config.max_attempts})",
+        )
+    if charged > run["charged"]:
+        raise refused(
+            3,
+            "charged count",
+            f"run {run_key} has {run['charged']} charged attempts and {charged} is more: the count is kept or lowered, "
+            "never raised",
+        )
+
+
+def _refuse_a_recollect_count(
+    db: sqlite3.Connection, config: LedgerConfig, run: sqlite3.Row, run_key: str, charged: int
+) -> None:
+    """Condition 3 of the recollect rule: the ledger's leases have the column `charged_added` (the merge's replay
+    recomputes the run's count from it, and would refuse the event of a ledger that has not), and N is below
+    `max_attempts`, not below the run's count and not above that count plus the number of the run's counted leases."""
+    if "charged_added" not in {column["name"] for column in db.execute("PRAGMA table_info(leases)")}:
+        raise refused(
+            3,
+            "charged count",
+            f"the ledger predates the column charged_added of its leases, so the charged count of the recollect of run "
+            f"{run_key} cannot be checked when the merge's replay reads it: recover-run --recollect is refused",
+        )
+    counted = db.execute("SELECT COUNT(*) FROM leases WHERE run_key=? AND state='counted'", (run_key,)).fetchone()[0]
+    if not 0 <= charged < config.max_attempts or not run["charged"] <= charged <= run["charged"] + counted:
+        raise refused(
+            3,
+            "charged count",
+            f"{charged} is not a count the recollect of run {run_key} may set: from {run['charged']} (its charged "
+            f"attempts now) to {run['charged'] + counted} (and one more for each of its {counted} counted leases), and "
+            f"below the ledger's max_attempts ({config.max_attempts})",
+        )
+
+
+def _facts(
+    db: sqlite3.Connection, config: LedgerConfig, run_key: str, charged: int, listing: RunList | None = None
+) -> _Facts:
+    """Decide conditions 1, 2, 2b and 3 on the ledger as it is (those of the recollect rule when `listing` is given);
+    raise `RecoverRefused` for the first that fails."""
+    run = _the_run(db, run_key, listing is not None)
     out = db.execute(_IN_THE_WAY, (run_key,)).fetchall()
     if out:
         shown = ", ".join(f"lease {row['id']} ({row['state']})" for row in out)
@@ -166,28 +283,26 @@ def _facts(db: sqlite3.Connection, config: LedgerConfig, run_key: str, charged: 
             f"{shown}: no settle gave its charged attempts, so a first settle, or a return of an expired lease, may "
             "still move the run's count",
         )
-    if not 0 <= charged < config.max_attempts:
-        raise refused(
-            3,
-            "charged count",
-            f"{charged} is not a count from 0 to {config.max_attempts - 1}, below the ledger's max_attempts "
-            f"({config.max_attempts})",
-        )
-    if charged > run["charged"]:
-        raise refused(
-            3,
-            "charged count",
-            f"run {run_key} has {run['charged']} charged attempts and {charged} is more: the count is kept or lowered, "
-            "never raised",
-        )
+    if listing is None:
+        _refuse_a_count(config, run, run_key, charged)
+    else:
+        _refuse_a_recollect_count(db, config, run, run_key, charged)
     leases = tuple(row[0] for row in db.execute("SELECT id FROM leases WHERE run_key=? ORDER BY id", (run_key,)))
-    return _Facts(run_key, run["state"], run["charged"], run["lease_id"], leases)
+    rule = RECOLLECT if listing is not None else DECLARED if charged == run["charged"] else WAIVER
+    return _Facts(run_key, run["state"], run["charged"], run["lease_id"], leases, rule)
 
 
-def _verified(db: sqlite3.Connection, config: LedgerConfig, run_key: str, charged: int, source: Source) -> _Facts:
+def _verified(
+    db: sqlite3.Connection,
+    config: LedgerConfig,
+    run_key: str,
+    charged: int,
+    source: Source,
+    listing: RunList | None = None,
+) -> _Facts:
     """Decide every ledger condition and that the sealed final read is the working copy's origin for this run, and is
     still the file that was read."""
-    facts = _facts(db, config, run_key, charged)
+    facts = _facts(db, config, run_key, charged, listing)
     _unchanged(source)
     if source.fingerprint != config.fingerprint:
         raise refused(
@@ -431,15 +546,19 @@ def _reading(db: sqlite3.Connection) -> Iterator[None]:
         db.execute("ROLLBACK")
 
 
-def _rule(facts: _Facts, charged: int) -> str:
-    return DECLARED if charged == facts.prior_charged else WAIVER
-
-
 def _write(
-    db: sqlite3.Connection, now: float, facts: _Facts, charged: int, source: Source, reason: str, actor: str
+    db: sqlite3.Connection,
+    now: float,
+    facts: _Facts,
+    charged: int,
+    source: Source,
+    reason: str,
+    actor: str,
+    listing: RunList | None = None,
 ) -> int:
-    """Put the run of `facts` back to pending with `charged` attempts and no latest lease, and log it; return the
-    event's number."""
+    """Put the run of `facts` back to pending with `charged` attempts and no latest lease, and log it (with the list's
+    SHA-256 under the recollect rule); return the event's number. The update is of the run as `facts` read it: its
+    state, count and latest lease, which under the recollect rule is the counted lease that is set aside."""
     changed = db.execute(
         "UPDATE runs SET state='pending', charged=?, lease_id=NULL WHERE run_key=? AND state=? AND charged=?"
         " AND lease_id IS ?",
@@ -455,12 +574,14 @@ def _write(
         "prior_charged": facts.prior_charged,
         "prior_lease_id": facts.prior_lease_id,
         "charged": charged,
-        "rule": _rule(facts, charged),
+        "rule": facts.rule,
         "leases": list(facts.leases),
         "source_sha256": source.sha256,
         "reason": reason,
         "actor": actor,
     }
+    if listing is not None:
+        detail["recollect_list_sha256"] = listing.sha256
     cursor = db.execute(
         "INSERT INTO events(at, kind, run_key, detail) VALUES(?,?,?,?)",
         (now, RECOVER, facts.run_key, json.dumps(detail, sort_keys=True)),
@@ -475,6 +596,16 @@ def _config_of(db: sqlite3.Connection, path: Path) -> LedgerConfig:
     return LedgerConfig.from_json(pinned[0])
 
 
+def _checked(run_key: str, charged: int, reason: str, actor: str) -> tuple[str, str]:
+    """The reason and the actor as recorded (the spaces around them taken off); `ValueError` for a run key that says
+    nothing, a charged count that is not a whole number, or a reason or an actor that says nothing."""
+    if not isinstance(run_key, str) or not run_key.strip():
+        raise ValueError(f"a run is named by its run key, got {run_key!r}")
+    if isinstance(charged, bool) or not isinstance(charged, int):
+        raise ValueError(f"a charged count is a whole number, got {charged!r}")
+    return text_of("reason", reason), text_of("actor", actor)
+
+
 def recover_in_file(
     path: Path,
     run_key: str,
@@ -483,49 +614,51 @@ def recover_in_file(
     reason: str,
     actor: str,
     *,
+    recollect: Path | None = None,
     dry_run: bool = False,
     clock: Callable[[], float] = time.time,
 ) -> Recovered:
     """Recover the run `run_key` in the working copy of a ledger at `path`, before its controller starts (the module's
-    docstring), given the sealed final it was copied from at `source`. With `dry_run` decide every condition, again at
-    the end as a real call does, and write nothing. Refused (`RecoverRefused`, nothing written) as the docstring says,
-    and while any controller holds the ledger or the probe cannot tell. `FileNotFoundError` for a ledger that is not
-    there, `ValueError` for a run key that says nothing, a charged count that is not a whole number, or a reason or an
-    actor that says nothing."""
-    if not isinstance(run_key, str) or not run_key.strip():
-        raise ValueError(f"a run is named by its run key, got {run_key!r}")
-    if isinstance(charged, bool) or not isinstance(charged, int):
-        raise ValueError(f"a charged count is a whole number, got {charged!r}")
-    reason, actor = text_of("reason", reason), text_of("actor", actor)
+    docstring), given the sealed final it was copied from at `source`. With `recollect`, the list file of the runs an
+    operator may set aside, the run is a done one whose counted attempt's result was lost, and it must be in the list
+    (the module's docstring, the recollect rule). With `dry_run` decide every condition, again at the end as a real call
+    does, and write nothing. Refused (`RecoverRefused`, nothing written) as the docstring says, and while any controller
+    holds the ledger or the probe cannot tell. `FileNotFoundError` for a ledger that is not there, `ValueError` for a
+    run key that says nothing, a charged count that is not a whole number, or a reason or an actor that says nothing."""
+    reason, actor = _checked(run_key, charged, reason, actor)
     refuse_a_linked_ledger(path)  # a file that is not there is a usage error before it is a controller's business
+    listing = None if recollect is None else read_run_list(recollect)  # once, before any file is opened for the run
+    if listing is not None:
+        require_run(listing, run_key)
     refuse_the_ledger_itself(Path(source), path)  # before any connection to the ledger: that sets its journal mode
     _no_controller(path)  # at once, so a held ledger is refused before the sealed final is read
     db = schema.connect(path)
     try:
         config = _config_of(db, path)
         with _reading(db):  # the first decision, so that a refusal of the ledger's own conditions costs no reading
-            _facts(db, config, run_key, charged)
+            _facts(db, config, run_key, charged, listing)
         evidence = read_source(source, path, run_key)  # no write lock is held while the sealed final is read
         if dry_run:  # what a real call decides last, in a transaction that writes nothing
             with _reading(db):
                 _no_controller(path)
-                facts = _verified(db, config, run_key, charged, evidence)
+                facts = _verified(db, config, run_key, charged, evidence, listing)
             seq = None
         else:
             with schema.transaction(db):  # the write lock is held: no controller can issue until this commits
                 _no_controller(path)
-                facts = _verified(db, config, run_key, charged, evidence)
-                seq = _write(db, clock(), facts, charged, evidence, reason, actor)
+                facts = _verified(db, config, run_key, charged, evidence, listing)
+                seq = _write(db, clock(), facts, charged, evidence, reason, actor, listing)
         return Recovered(
             run_key,
             facts.prior_state,
             facts.prior_charged,
             facts.prior_lease_id,
             charged,
-            _rule(facts, charged),
+            facts.rule,
             facts.leases,
             evidence.sha256,
             seq,
+            None if listing is None else listing.sha256,
         )
     finally:
         db.close()
@@ -533,17 +666,19 @@ def recover_in_file(
 
 def described(done: Recovered) -> str:
     """What a recovery (or a dry run) shows an operator: the run, its state and charged count before and after, the
-    rule and the event's number."""
+    rule (and under the recollect rule the lease set aside) and the event's number."""
     lead = "would recover" if done.event_seq is None else "recovered"
+    aside = f", lease {done.prior_lease_id} set aside" if done.rule == RECOLLECT else ""
     tail = "" if done.event_seq is None else f", event #{done.event_seq}"
     return (
         f"{lead} run {done.run_key}: {done.prior_state} with {done.prior_charged} charged -> pending with "
-        f"{done.charged} charged, rule {done.rule}{tail}"
+        f"{done.charged} charged, rule {done.rule}{aside}{tail}"
     )
 
 
 __all__ = [
     "DECLARED",
+    "RECOLLECT",
     "RECOVER",
     "WAIVER",
     "Recovered",

@@ -43,13 +43,14 @@ class Lost:
     clock: FakeClock
 
 
-def _seal(ledger: Ledger, root: Path) -> tuple[Path, Path]:
-    """Close the campaign's ledger as its final and copy that file to the working copy; return both paths."""
+def _seal(ledger: Ledger, root: Path, work: str = "work") -> tuple[Path, Path]:
+    """Close the campaign's ledger as its final and copy that file to the working copy under `root/work`; return both
+    paths."""
     final = ledger.path
     ledger.close()
     assert not final.with_name(final.name + "-wal").exists(), "a closed ledger leaves no write-ahead log"
     set_journal_mode(final, "DELETE")  # sealed as the merge's snapshot is: a ledger the dispatcher left in WAL is not
-    copy = ledger_path(root / "work")
+    copy = ledger_path(root / work)
     copy.parent.mkdir(parents=True)
     shutil.copy2(final, copy)
     return final, copy
@@ -89,6 +90,103 @@ def lost_run(tmp_path: Path, *, state: str = "infra_exhausted", charges: tuple[i
     assert (run.state, run.charged) == (state, sum(charges))
     final, copy = _seal(ledger, tmp_path)
     return Lost(tmp_path, copy, final, run_key, state, sum(charges), tuple(ids), clock)
+
+
+def done_run(tmp_path: Path, *, charges: tuple[int, ...] = (), ended_charged: int = 0, **config) -> Lost:
+    """A campaign whose first run took one lease for each of `charges`, each ending `infra_fail` counted and charging
+    that many attempts, and one more that ended `done` charging `ended_charged`: the run is `done`, its latest lease is
+    the counted one that ended it, and the ledger is sealed and copied as `lost_run` does."""
+    ledger, clock = make(tmp_path / "campaign", runs=plan(tasks=2, conditions=("api-none",)), **config)
+    join(ledger, clock, FED)
+    ids, run_key = [], None
+    for ended in (*charges, None):
+        lease = leased(ledger, FED)
+        run_key = run_key or lease.run_key
+        assert lease.run_key == run_key, "the run is leased again as soon as it is pending"
+        fields = (
+            {"state": "done", "charged": ended_charged} if ended is None else {"state": "infra_fail", "charged": ended}
+        )
+        assert finish(ledger, lease, **fields) == "counted"
+        ids.append(lease.lease_id)
+        clock.advance(60)
+    run = ledger.run(run_key)
+    assert (run.state, run.charged, run.lease_id) == ("done", sum(charges) + ended_charged, ids[-1])
+    final, copy = _seal(ledger, tmp_path)
+    return Lost(tmp_path, copy, final, run_key, "done", run.charged, tuple(ids), clock)
+
+
+def done_after_losses(tmp_path: Path, *, losses: int = 2, **config) -> Lost:
+    """A campaign with a budget whose only run lost `losses` federations in turn, each settled from its dead store's log
+    (one charged attempt and a spend), and was then leased again and ended `done` charging nothing: the run is `done`
+    on `losses` charged attempts, its latest lease the counted one that ended it, and the ledger is sealed and copied as
+    `lost_run` does. The charged attempts are the ones the losses' settles gave, not those of a counted lease."""
+    ledger, clock = make(
+        tmp_path / "campaign",
+        runs=plan(tasks=1, conditions=("api-none",)),
+        max_usd=10.0,
+        grants_usd={"m1": 1.0},
+        **config,
+    )
+    ids = []
+    for number in range(1, losses + 1):
+        lease = lose(ledger, clock, f"fed-{number}")
+        ledger.settle(lease.lease_id, 100_000, "root", attempts_charged=1)
+        ids.append(lease.lease_id)
+    join(ledger, clock, "fed-last")
+    last = leased(ledger, "fed-last")
+    assert finish(ledger, last, state="done", charged=0) == "counted"
+    ids.append(last.lease_id)
+    run_key = ledger.runs()[0].run_key
+    run = ledger.run(run_key)
+    assert (run.state, run.charged, run.lease_id) == ("done", losses, last.lease_id)
+    final, copy = _seal(ledger, tmp_path)
+    return Lost(tmp_path, copy, final, run_key, "done", run.charged, tuple(ids), clock)
+
+
+def ended_again(found: Lost, *, work: str, charged: int = 0) -> Lost:
+    """The working copy of a recovered run (`found.path`, after the recovery) given to a dispatcher, which leases the
+    run again and ends it `done` charging `charged` attempts, and sealed again: that file is the new sealed final, and a
+    new working copy of it is made under `root/work`."""
+    ledger = open_ledger(found)
+    try:
+        lease = leased(ledger, FED)
+        assert lease.run_key == found.run_key, "the recovered run is the first to be leased again"
+        assert finish(ledger, lease, state="done", charged=charged) == "counted"
+        found.clock.advance(60)
+        run = ledger.run(found.run_key)
+        assert (run.state, run.lease_id) == ("done", lease.lease_id)
+    except BaseException:
+        ledger.close()
+        raise
+    final, copy = _seal(ledger, found.root, work)  # closes the ledger
+    return Lost(
+        found.root, copy, final, found.run_key, "done", run.charged, (*found.leases, lease.lease_id), found.clock
+    )
+
+
+def write_list(root: Path, *lines: str, name: str = "recollect.txt") -> Path:
+    """The operator's list of runs to set aside: `lines`, one per line, in a file under `root`."""
+    path = root / name
+    path.write_text("".join(f"{line}\n" for line in lines), encoding="utf-8")
+    return path
+
+
+def list_naming(found: Lost, *lines: str, name: str = "recollect.txt") -> Path:
+    """The list file that names the run of `found` (after a comment and a blank line), with `lines` after it."""
+    return write_list(found.root, "# the runs the harness lost the result of", "", found.run_key, *lines, name=name)
+
+
+def recollect_arguments(found: Lost, changes: dict) -> dict:
+    """`changes` to the command's arguments with what a recollect of the run takes unless they say otherwise: a list
+    that names the run, and N the run's own count."""
+    arguments = {"recollect": None, "charged": found.charged} | changes
+    arguments["recollect"] = arguments["recollect"] or list_naming(found)
+    return arguments
+
+
+def recollect_found(found: Lost, **changes):
+    """The command with `--recollect` on the done run (`recover_found`'s arguments may be changed)."""
+    return recover_found(found, **recollect_arguments(found, changes))
 
 
 def lost_by_losses(tmp_path: Path) -> Lost:
@@ -181,8 +279,9 @@ def open_ledger(found: Lost) -> Ledger:
 
 
 def recover_found(found: Lost, **changes):
-    """The command on the lost run (`run_key`, `charged`, `source` and `dry_run` may be changed), on the found clock."""
-    arguments = {"run_key": found.run_key, "charged": 0, "source": found.source, "dry_run": False}
+    """The command on the lost run (`run_key`, `charged`, `source`, `recollect` and `dry_run` may be changed), on the
+    found clock."""
+    arguments = {"run_key": found.run_key, "charged": 0, "source": found.source, "recollect": None, "dry_run": False}
     arguments.update(changes)
     return recover_in_file(
         found.path,
@@ -191,6 +290,7 @@ def recover_found(found: Lost, **changes):
         arguments["source"],
         WHY,
         "op-1",
+        recollect=arguments["recollect"],
         dry_run=arguments["dry_run"],
         clock=found.clock,
     )
