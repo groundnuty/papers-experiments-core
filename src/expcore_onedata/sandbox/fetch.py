@@ -4,8 +4,11 @@
 A study's harness may find in a run's read log that the agent's script named its result at a path under `/tmp`, or under
 `/work` but outside the collected `/work/output`. `fetch(path, base)` copies that one file out, after `collect` and
 before `stop`: the run's files still exist, and nothing of the agent's runs (the collection quiesced it; an `exec` after
-the collection voids it for a fetch). It is collection only: nothing is mounted, written or run in the sandbox, nothing
-of it goes in the run's metadata, and the agent cannot observe it.
+the collection voids it for a fetch). It is collection only: no cell runs and nothing is added to the sandbox; the only
+processes are the collection's own copy helper (as root on Docker; as the driver on Apptainer, with `work_disk =
+"image"` in the collection's one-shot execs of the image, each mounting it anew as the collection's do); the only change
+to the run's files is the collection's own (on Apptainer, the owner's read bit given back to an entry of /work the agent
+locked, `copyhelper.py`); nothing of it goes in the run's metadata; and nothing of the agent's runs to observe it.
 
 * `path` is the absolute path the agent saw, read lexically (`locate`): under `/tmp`, or under `/work` but not under
   `/work/output`; no empty, '.' or '..' name, no NUL, no name longer than `NAME_MAX` bytes and no path longer than
