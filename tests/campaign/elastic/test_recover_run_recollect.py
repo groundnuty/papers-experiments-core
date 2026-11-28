@@ -5,6 +5,7 @@ the counted one that ended it `done`, and the charged count it is given is from 
 number of its counted leases. Each refusal changes one thing of the done run the success test accepts, and must leave
 every table of the working copy, `sqlite_sequence` included, and the sealed final's bytes as they were."""
 
+import errno
 import hashlib
 import json
 import os
@@ -29,7 +30,7 @@ from recover_support import (
 from recover_support import assert_refused as _refused_as_is
 from reopen_support import dump, sha256_of, sql
 
-from expcore.campaign.elastic import Ledger, awareness
+from expcore.campaign.elastic import Ledger, awareness, recollectlist
 from expcore.campaign.elastic import recoverrun as module
 from expcore.campaign.elastic.recollectlist import MAX_BYTES
 from expcore.campaign.elastic.records import RecoverRefused
@@ -257,6 +258,65 @@ def test_a_directory_and_a_named_pipe_are_not_lists(tmp_path):
     pipe = found.root / "pipe.txt"
     os.mkfifo(pipe)
     _refused(found, 6, "is not a regular file", recollect=pipe)
+
+
+class _Unreadable:
+    """The list's open file, as `os.fdopen` gave it, whose read fails; it notes its descriptor when it is closed."""
+
+    def __init__(self, handle, closed: list[int]) -> None:
+        self.handle, self.fd, self.closed = handle, handle.fileno(), closed
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.handle.close()
+        if self.handle.closed:
+            self.closed.append(self.fd)
+
+    def read(self, size: int) -> bytes:
+        raise OSError(errno.EIO, "Input/output error")
+
+
+class _OsFailingAfterTheOpen:
+    """The `os` of the list's reader, whose `fstat` or whose file's `read` fails once the list is open, and which keeps
+    the descriptors it opened and the ones that were closed."""
+
+    def __init__(self, failing: str) -> None:
+        self.failing, self.opened, self.closed = failing, [], []
+
+    def __getattr__(self, name):
+        return getattr(os, name)
+
+    def open(self, *args):
+        self.opened.append(os.open(*args))
+        return self.opened[-1]
+
+    def close(self, fd):
+        self.closed.append(fd)
+        os.close(fd)
+
+    def fstat(self, fd):
+        if self.failing == "fstat":
+            raise OSError(errno.EIO, "Input/output error")
+        return os.fstat(fd)
+
+    def fdopen(self, fd, mode):
+        handle = os.fdopen(fd, mode)
+        return _Unreadable(handle, self.closed) if self.failing == "read" else handle
+
+
+@pytest.mark.parametrize("failing", ["fstat", "read"])
+def test_a_list_that_cannot_be_read_once_it_is_open_is_refused_as_condition_6_and_its_descriptor_is_closed(
+    tmp_path, monkeypatch, failing
+):
+    found = done_run(tmp_path)
+    fake = _OsFailingAfterTheOpen(failing)
+    monkeypatch.setattr(recollectlist, "os", fake)
+    message = _refused(found, 6, "cannot be read (OSError: Input/output error)", recollect=list_naming(found))
+    assert "recollect list" in message
+    assert len(fake.opened) == 1
+    assert fake.closed == fake.opened
 
 
 def test_a_list_over_the_largest_size_is_refused_whatever_it_says(tmp_path):

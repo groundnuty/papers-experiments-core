@@ -4,8 +4,9 @@
 The file names the runs whose result the harness lost, one run key per line; a blank line and a line that starts with
 `#` (after the spaces around it are taken off) say nothing. It is read through one file descriptor opened without
 following a link, must be a regular file of at most `MAX_BYTES` and valid UTF-8, and its SHA-256 is the digest of the
-bytes that were read, which the recovery's event records. A refusal is condition 6 of `recover-run` (`RecoverRefused`),
-decided before the ledger is opened, so a bad list costs no reading of the ledger or the sealed final.
+bytes that were read, which the recovery's event records. A refusal is condition 6 of `recover-run` (`RecoverRefused`;
+a failing `fstat` or read of the open file is one too, never a raw `OSError`), decided before the ledger is opened, so a
+bad list costs no reading of the ledger or the sealed final.
 """
 
 import hashlib
@@ -40,15 +41,23 @@ def _read_bytes(path: Path) -> bytes:
             raise _refused(f"{path} is a symbolic link: it is a regular file, never followed")
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
     except OSError as error:
-        raise _refused(f"{path} cannot be opened ({type(error).__name__}: {error.strerror})") from None
+        raise _refused(f"{path} cannot be opened ({type(error).__name__}: {error.strerror or error})") from None
     try:
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
-            raise _refused(f"{path} is not a regular file")
-    except BaseException:
-        os.close(fd)
-        raise
-    with os.fdopen(fd, "rb") as handle:
-        data = handle.read(MAX_BYTES + 1)  # one byte more than the cap shows a file that is over it, however it grew
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise _refused(f"{path} is not a regular file")
+            handle = os.fdopen(fd, "rb")  # the descriptor is the handle's from here
+        except BaseException:
+            os.close(fd)
+            raise
+        with handle:
+            data = handle.read(
+                MAX_BYTES + 1
+            )  # one byte more than the cap shows a file that is over it, however it grew
+    except (
+        OSError
+    ) as error:  # the file is open: a failing fstat or read is the same refusal as a file that did not open
+        raise _refused(f"{path} cannot be read ({type(error).__name__}: {error.strerror or error})") from None
     if len(data) > MAX_BYTES:
         raise _refused(f"{path} is larger than {MAX_BYTES} bytes: it is not a list of run keys")
     return data
