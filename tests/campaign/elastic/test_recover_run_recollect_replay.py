@@ -4,6 +4,7 @@ event whose rule is `recollect` and whose `prior_lease_id` is the counted lease 
 pending with no latest lease, and the old counted completion stays in the history. Every other recovery of a done run
 is refused with the same message, whatever the tables say, and so is a recollect the tables do not show."""
 
+import hashlib
 import json
 import re
 
@@ -12,6 +13,7 @@ from elastic_support import leased
 from recover_support import (
     FED,
     Lost,
+    done_after_losses,
     done_run,
     ended_again,
     events_of,
@@ -26,6 +28,7 @@ from expcore.campaign.ledger_read import LedgerFacts, LedgerRefused, read_ledger
 
 REMOVED = "<removed>"  # a field of the forged event given this value is taken out of it
 DONE_REFUSED = r"recovers run .*, which its events give as done: the ledger's tables are not what its events give"
+LIST_SHA = hashlib.sha256(b"the operator's list").hexdigest()
 
 
 def _facts(found: Lost) -> LedgerFacts:
@@ -39,6 +42,14 @@ def _forge_the_last_event(found: Lost, **changes) -> None:
     event = events_of(found.path)[-1]
     detail = {key: value for key, value in (json.loads(event["detail"]) | changes).items() if value != REMOVED}
     sql(found.path, "UPDATE events SET detail=? WHERE seq=?", json.dumps(detail, sort_keys=True), event["seq"])
+
+
+def _forge_the_last_event_and_the_row(found: Lost, **changes) -> None:
+    """`_forge_the_last_event`, and the run row's charged count made the event's when that is a whole number, so that
+    the row is what the forged event says and only the event's own fields can be refused."""
+    _forge_the_last_event(found, **changes)
+    if type(changes.get("charged")) is int:
+        sql(found.path, "UPDATE runs SET charged=? WHERE run_key=?", changes["charged"], found.run_key)
 
 
 def test_the_replay_accepts_a_recollected_ledger_and_the_old_counted_completion_stays_in_its_history(tmp_path):
@@ -168,3 +179,177 @@ def test_a_run_recollected_twice_replays_and_the_second_event_names_the_second_l
     _forge_the_last_event(again, prior_lease_id=found.leases[0])
     with pytest.raises(LedgerRefused, match=DONE_REFUSED):
         _facts(again)
+
+
+@pytest.mark.parametrize(
+    "listed",
+    [
+        pytest.param(REMOVED, id="missing"),
+        pytest.param(None, id="null"),
+        pytest.param("", id="empty"),
+        pytest.param(5, id="number"),
+        pytest.param("0" * 63, id="too-short"),
+        pytest.param("0" * 65, id="too-long"),
+        pytest.param("A" * 64, id="uppercase"),
+        pytest.param("g" * 64, id="not-hex"),
+        pytest.param(LIST_SHA + "\n", id="trailing-newline"),
+    ],
+)
+def test_the_replay_refuses_a_recollect_that_carries_no_sha256_of_the_operators_list(tmp_path, listed):
+    found = done_run(tmp_path, charges=(1,))
+    recollect_found(found, charged=1)
+    _facts(found)  # the event as the verb wrote it, with the list's hash, is accepted
+    _forge_the_last_event(found, recollect_list_sha256=listed)
+    with pytest.raises(LedgerRefused, match=r"recollects run .* with no SHA-256 of the operator's list"):
+        _facts(found)
+
+
+@pytest.mark.parametrize("charged", [2, 3, 4, 5])
+def test_the_replay_accepts_every_count_the_verb_accepts_at_and_between_both_bounds(tmp_path, charged):
+    """The run is done on 2 charged attempts with 3 counted leases (two `infra_fail`, one `done`): the verb accepts 2 to
+    5 under a `max_attempts` of 6."""
+    found = done_run(tmp_path, charges=(1, 1), max_attempts=6)
+    recollect_found(found, charged=charged)
+    run = _facts(found).runs[found.run_key]
+    assert (run.state, run.lease_id, run.charged) == ("pending", None, charged)
+
+
+@pytest.mark.parametrize("charged", [2, 3])
+def test_the_replay_accepts_a_recollect_of_a_run_whose_earlier_attempts_were_lost_and_settled(tmp_path, charged):
+    """The run's two charged attempts are the losses' settles, which its counted lease does not carry: the replay's
+    count of the run before the recollect is the one the verb read, whatever made it."""
+    found = done_after_losses(tmp_path, max_attempts=6)
+    recollect_found(found, charged=charged)
+    run = _facts(found).runs[found.run_key]
+    assert (run.state, run.lease_id, run.charged) == ("pending", None, charged)
+
+
+def test_the_replay_accepts_a_run_recollected_twice_with_its_count_raised_each_time(tmp_path):
+    found = done_run(tmp_path, charges=(1,), max_attempts=6)
+    recollect_found(found, charged=2)
+    again = ended_again(found, work="work2", charged=1)  # the second done attempt charges one more: 3
+    recollect_found(again, charged=5)  # from 3 to 3 plus its four counted leases, below 6
+    run = _facts(again).runs[found.run_key]
+    assert (run.state, run.lease_id, run.charged) == ("pending", None, 5)
+    first, second = (json.loads(event["detail"]) for event in events_of(again.path))
+    assert (first["prior_charged"], first["charged"], second["prior_charged"], second["charged"]) == (1, 2, 3, 5)
+
+
+@pytest.mark.parametrize(
+    ("max_attempts", "forged"),
+    [
+        (6, {"charged": 1}),  # below the run's own count: the charge lowered
+        (6, {"charged": 0, "prior_charged": 0}),  # lowered to nothing, with a prior count that says there was none
+        (7, {"charged": 6}),  # above the run's count plus its counted leases (2 + 3)
+        (5, {"charged": 5}),  # inside those bounds, but not below max_attempts
+        (6, {"prior_charged": 1, "charged": 2}),  # a prior count the events do not give (they give 2)
+        (6, {"prior_charged": 3, "charged": 3}),
+        (6, {"prior_charged": 1, "charged": 1}),
+        (6, {"prior_state": "pending"}),
+        (6, {"prior_state": REMOVED}),
+        (6, {"charged": True}),  # `true` is 1 to Python's ==, and a count is a whole number
+        (6, {"charged": 2.0}),
+        (6, {"charged": "2"}),
+        (6, {"charged": None}),
+        (6, {"charged": REMOVED}),
+        (6, {"prior_charged": True}),
+        (6, {"prior_charged": 2.0}),
+        (6, {"prior_charged": None}),
+        (6, {"prior_charged": REMOVED}),
+    ],
+    ids=lambda value: str(value).replace("<removed>", "removed").replace(" ", ""),
+)
+def test_the_replay_refuses_a_recollect_whose_charge_is_not_the_one_the_rule_and_the_events_give(
+    tmp_path, max_attempts, forged
+):
+    """A real recollect of a run done on 2 charged attempts with 3 counted leases, with the event's charge fields
+    changed by hand and the run row made to say the same, so that only the replay's check of the event can refuse it."""
+    found = done_run(tmp_path, charges=(1, 1), max_attempts=max_attempts)
+    recollect_found(found, charged=2)
+    _facts(found)
+    _forge_the_last_event_and_the_row(found, **forged)
+    with pytest.raises(LedgerRefused, match=r"recollects run .* (from .* with .* charged attempts to|to \d+ charged)"):
+        _facts(found)
+
+
+def test_the_replay_refuses_a_recollect_after_a_recovery_whose_charged_count_was_not_a_whole_number(tmp_path):
+    """The run was recovered once as a lost run, its next lease ended it done, and it is recollected: the count the
+    replay starts from is the first recovery's, which the event gave as a boolean."""
+    found = lost_run(tmp_path)
+    _recover(found, charged=1)
+    _forge_the_last_event(found, charged=True)
+    done = ended_again(found, work="work2")
+    recollect_found(done, charged=1)
+    with pytest.raises(LedgerRefused, match=r"recollects run .*, whose last recovery gave no whole charged count"):
+        _facts(done)
+
+
+def test_the_replay_refuses_a_recovered_run_with_no_lease_since_whose_event_gave_no_whole_count(tmp_path):
+    found = lost_run(tmp_path)
+    _recover(found, charged=1)
+    _forge_the_last_event(found, charged="1")
+    with pytest.raises(
+        LedgerRefused, match=r"its last event \(\d+\) is a recovery that put it back to pending with '1'"
+    ):
+        _facts(found)
+
+
+def test_the_replay_refuses_a_prior_lease_that_is_a_boolean_for_a_run_whose_lease_is_the_first(tmp_path):
+    """Lease 1 is the run's counted lease, and JSON `true` equals 1 to Python's ==: it is not a lease id."""
+    found = done_run(tmp_path)
+    recollect_found(found)
+    _facts(found)
+    _forge_the_last_event(found, prior_lease_id=True)
+    with pytest.raises(LedgerRefused, match=DONE_REFUSED):
+        _facts(found)
+
+
+def test_the_replay_refuses_a_prior_lease_that_is_a_boolean_for_a_lost_run_whose_lease_is_the_first(tmp_path):
+    found = lost_run(tmp_path, charges=(1,), max_attempts=1)
+    assert found.leases == (1,)
+    _recover(found, charged=0)
+    _facts(found)
+    _forge_the_last_event(found, prior_lease_id=True)
+    with pytest.raises(LedgerRefused, match=r"records prior lease True for run .*, where its events give 1"):
+        _facts(found)
+
+
+def test_the_replay_refuses_the_rule_recollect_on_a_run_the_events_do_not_give_as_done(tmp_path):
+    """A recovery of a lost run, the right prior lease and a list's hash, relabelled `recollect`: the run never ended
+    done, so there is no counted lease to set aside, whatever the event says."""
+    found = lost_run(tmp_path)
+    _recover(found, charged=1)  # a waiver
+    _forge_the_last_event(found, rule="recollect", recollect_list_sha256=LIST_SHA)
+    with pytest.raises(LedgerRefused, match=r"is a recollect of run .*, which its events do not give as done"):
+        _facts(found)
+
+
+@pytest.mark.parametrize("made", ["recollect", "waiver"])
+@pytest.mark.parametrize(
+    "corrupted",
+    [
+        ("UPDATE runs SET state='harness_error' WHERE run_key=?", ()),  # the row the verb left, with its state changed
+        ("UPDATE runs SET state='infra_exhausted' WHERE run_key=?", ()),
+        ("UPDATE runs SET state='leased' WHERE run_key=?", ()),
+        ("UPDATE runs SET charged=charged+1 WHERE run_key=?", ()),
+        ("UPDATE runs SET charged=0 WHERE run_key=?", ()),
+    ],
+    ids=lambda corrupted: corrupted[0].split(" SET ")[1].split(" WHERE")[0],
+)
+def test_the_replay_refuses_a_recovered_run_with_no_lease_since_whose_row_is_not_pending_with_the_events_count(
+    tmp_path, made, corrupted
+):
+    """After a recovery that no lease followed, the run row is pending with the charged count the event gave and no
+    latest lease. A row that says anything else with its latest lease still cleared is refused, by the recollect rule's
+    event and by the old rules' alike."""
+    if made == "recollect":
+        found = done_run(tmp_path, charges=(1,))
+        recollect_found(found, charged=1)
+    else:
+        found = lost_run(tmp_path)
+        _recover(found, charged=1)
+    _facts(found)  # as the verb left it
+    statement, _ = corrupted
+    sql(found.path, statement, found.run_key)
+    with pytest.raises(LedgerRefused, match=r"its last event \(\d+\) is a recovery that put it back to pending with 1"):
+        _facts(found)

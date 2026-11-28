@@ -80,7 +80,10 @@ source of 4, 5 and the working copy of 4 among them):
 The change is the one above, and the event's rule is `recollect`: its detail is that of the other rules (its
 `prior_lease_id` is the counted lease that is set aside) with `recollect_list_sha256` added. Every lease row, including
 that lease, which stays `counted`, and every settlement stay as they were. The merge's replay accepts the event of a
-done run only with that rule and that lease. Without `recollect` a `done` run is refused as before (condition 1).
+done run only with that rule and that lease, with the list's SHA-256, and with the charge the verb allowed (from the
+run's count then, which the replay recomputes, to that count plus the run's counted leases so far, below
+`max_attempts`); for every rule, it reads a run whose last event is a recovery as `pending` with the event's count.
+Without `recollect` a `done` run is refused as before (condition 1).
 """
 
 import hashlib

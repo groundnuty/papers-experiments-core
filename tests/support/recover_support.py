@@ -115,6 +115,34 @@ def done_run(tmp_path: Path, *, charges: tuple[int, ...] = (), ended_charged: in
     return Lost(tmp_path, copy, final, run_key, "done", run.charged, tuple(ids), clock)
 
 
+def done_after_losses(tmp_path: Path, *, losses: int = 2, **config) -> Lost:
+    """A campaign with a budget whose only run lost `losses` federations in turn, each settled from its dead store's log
+    (one charged attempt and a spend), and was then leased again and ended `done` charging nothing: the run is `done`
+    on `losses` charged attempts, its latest lease the counted one that ended it, and the ledger is sealed and copied as
+    `lost_run` does. The charged attempts are the ones the losses' settles gave, not those of a counted lease."""
+    ledger, clock = make(
+        tmp_path / "campaign",
+        runs=plan(tasks=1, conditions=("api-none",)),
+        max_usd=10.0,
+        grants_usd={"m1": 1.0},
+        **config,
+    )
+    ids = []
+    for number in range(1, losses + 1):
+        lease = lose(ledger, clock, f"fed-{number}")
+        ledger.settle(lease.lease_id, 100_000, "root", attempts_charged=1)
+        ids.append(lease.lease_id)
+    join(ledger, clock, "fed-last")
+    last = leased(ledger, "fed-last")
+    assert finish(ledger, last, state="done", charged=0) == "counted"
+    ids.append(last.lease_id)
+    run_key = ledger.runs()[0].run_key
+    run = ledger.run(run_key)
+    assert (run.state, run.charged, run.lease_id) == ("done", losses, last.lease_id)
+    final, copy = _seal(ledger, tmp_path)
+    return Lost(tmp_path, copy, final, run_key, "done", run.charged, tuple(ids), clock)
+
+
 def ended_again(found: Lost, *, work: str, charged: int = 0) -> Lost:
     """The working copy of a recovered run (`found.path`, after the recovery) given to a dispatcher, which leases the
     run again and ends it `done` charging `charged` attempts, and sealed again: that file is the new sealed final, and a
