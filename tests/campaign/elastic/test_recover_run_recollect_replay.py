@@ -37,9 +37,10 @@ def _facts(found: Lost) -> LedgerFacts:
     return read_ledger(snapshot.read_bytes(), "0" * 64)
 
 
-def _forge_the_last_event(found: Lost, **changes) -> None:
-    """Change the detail of the ledger's last `operator_recover` event by hand; a field given `REMOVED` is taken out."""
-    event = events_of(found.path)[-1]
+def _forge_the_last_event(found: Lost, *, index: int = -1, **changes) -> None:
+    """Change the detail of the ledger's last `operator_recover` event (the `index`-th) by hand; a field given `REMOVED`
+    is taken out."""
+    event = events_of(found.path)[index]
     detail = {key: value for key, value in (json.loads(event["detail"]) | changes).items() if value != REMOVED}
     sql(found.path, "UPDATE events SET detail=? WHERE seq=?", json.dumps(detail, sort_keys=True), event["seq"])
 
@@ -364,3 +365,55 @@ def test_a_ledger_made_before_the_column_charged_added_still_replays_as_it_did_w
     facts = _facts(found)
     assert {lease.charged_added for lease in facts.leases.values()} == {0}
     assert facts.runs[found.run_key].state == "pending"
+
+
+@pytest.mark.parametrize(("made", "charged"), [("waiver", 0), ("declared", 1)])
+def test_the_replay_refuses_a_recovered_run_with_no_lease_since_whose_event_gave_a_negative_count(
+    tmp_path, made, charged
+):
+    """The row says what the event says, -1, and the event was never one the verb writes (it requires 0 or more): the
+    row check of every rule refuses a count that is below 0, as one that is not a whole number."""
+    found = lost_run(tmp_path, state="harness_error", charges=(1,))
+    assert _recover(found, charged=charged).rule == made
+    _facts(found)
+    _forge_the_last_event(found, charged=-1)
+    sql(found.path, "UPDATE runs SET charged=-1 WHERE run_key=?", found.run_key)
+    with pytest.raises(
+        LedgerRefused, match=r"its last event \(\d+\) is a recovery that put it back to pending with -1"
+    ):
+        _facts(found)
+
+
+def test_the_replay_refuses_a_recollect_that_follows_a_recovery_whose_count_was_negative_and_charges_negatively(
+    tmp_path,
+):
+    """A waiver of -1 gives the replay a count of -1 for the run, the recollect after it names -1 as the run's count
+    then and as the count it sets, and the row says -1: every comparison holds, and only the lower bound refuses."""
+    found = lost_run(tmp_path)
+    _recover(found, charged=1)
+    done = ended_again(found, work="work2")
+    recollect_found(done, charged=1)
+    _facts(done)
+    _forge_the_last_event(done, index=0, charged=-1)
+    _forge_the_last_event(done, index=1, prior_charged=-1, charged=-1)
+    sql(done.path, "UPDATE runs SET charged=-1 WHERE run_key=?", done.run_key)
+    with pytest.raises(LedgerRefused, match=r"recollects run .*, whose last recovery gave no whole charged count of 0"):
+        _facts(done)
+
+
+@pytest.mark.parametrize("added", ["bad", 1.5, -1], ids=repr)
+def test_the_replay_refuses_a_recollect_of_a_run_with_a_lease_whose_charged_added_is_not_a_count_naming_the_lease(
+    tmp_path, added
+):
+    """The run's count before the recollect is summed from its leases' `charged_added`: a text or a fraction in the
+    column is a refusal of the ledger, not a `TypeError` of the sum, and a negative number is refused as the writer
+    would never have written it."""
+    found = done_run(tmp_path, charges=(1,), max_attempts=6)
+    recollect_found(found, charged=1)
+    _facts(found)
+    sql(found.path, "UPDATE leases SET charged_added=? WHERE id=?", added, found.leases[0])
+    with pytest.raises(
+        LedgerRefused,
+        match=rf"recollects run .*, whose lease {found.leases[0]} holds {re.escape(repr(added))} as its charged_added",
+    ):
+        _facts(found)

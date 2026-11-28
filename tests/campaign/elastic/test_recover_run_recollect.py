@@ -25,6 +25,7 @@ from recover_support import (
     open_ledger,
     recollect_arguments,
     recollect_found,
+    recover_found,
     write_list,
 )
 from recover_support import assert_refused as _refused_as_is
@@ -392,6 +393,24 @@ def test_a_charged_count_outside_the_runs_own_to_its_own_plus_its_counted_leases
 ):
     found = done_run(tmp_path, charges=charges)
     _refused(found, 3, phrase, charged=charged)
+
+
+@pytest.mark.parametrize("dry_run", [False, True])
+def test_a_ledger_made_before_the_column_charged_added_is_refused_as_condition_3_and_left_as_it_was(tmp_path, dry_run):
+    """The replay recomputes the run's count from each lease's `charged_added` and reads a ledger without the column as
+    0 for every lease, so it would refuse the event the verb committed: the verb refuses it first, as condition 3."""
+    found = done_run(tmp_path)
+    sql(found.path, "ALTER TABLE leases DROP COLUMN charged_added")
+    message = _refused(found, 3, "predates the column charged_added", dry_run=dry_run)
+    assert f"run {found.run_key}" in message
+    assert events_of(found.path) == []
+
+
+def test_a_ledger_made_before_the_column_charged_added_still_has_a_lost_run_recovered_without_recollect(tmp_path):
+    found = lost_run(tmp_path)
+    sql(found.path, "ALTER TABLE leases DROP COLUMN charged_added")
+    done = recover_found(found, charged=1)
+    assert (done.rule, done.charged) == ("waiver", 1)
 
 
 @pytest.mark.parametrize("charged", [True, 1.0, "1", None])

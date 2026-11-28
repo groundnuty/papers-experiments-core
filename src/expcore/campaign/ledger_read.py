@@ -18,8 +18,9 @@ their global sequence, and refuses a ledger whose tables say anything else:
   history. The rule `recollect` is read only so, never for a run that is not done, and only with the SHA-256 of the
   operator's list and a charged count N that is the run's charged count at that point (`prior_charged`, recomputed
   from the last recovery's count and the `charged_added` of the leases issued since) or at most one more for each
-  counted lease of the run, and below `max_attempts`. A run whose last event is a recovery, with no lease since, must
-  be `pending` in its row with the charged count that event gave;
+  counted lease of the run, and below `max_attempts`; both are whole numbers of 0 or more, as the `charged_added` of
+  each lease read for it is. A run whose last event is a recovery, with no lease since, must be `pending` in its row
+  with the charged count that event gave;
 - `report` counts exactly when its lease is its run's latest and the run is not done; any other is superseded;
 - `counted` and `superseded` settle a lease whose completion was read so; a `counted` completion that ended `done`
   makes its run done; `lost` settles a lease too, and a lease is settled once.
@@ -308,7 +309,7 @@ class _Replay:
             charged = detail.get("charged")
             self.latest[run] = None
             self.since[run] = []
-            self.base[run] = charged if _whole(charged) else None
+            self.base[run] = charged if _count(charged) else None
             self.recovered[run] = (event["seq"], charged)
 
     def recollect(self, event: Mapping[str, Any], run: str, detail: Mapping[str, Any]) -> None:
@@ -322,10 +323,12 @@ class _Replay:
         if not (isinstance(listed, str) and _SHA256.fullmatch(listed)):
             raise self.refuse(event, f"recollects run {run} with no SHA-256 of the operator's list: {listed!r}")
         charged, prior = detail.get("charged"), detail.get("prior_charged")
-        known = self.charged_before(run)
+        known = self.charged_before(event, run)
         if known is None:
-            raise self.refuse(event, f"recollects run {run}, whose last recovery gave no whole charged count")
-        if detail.get("prior_state") != "done" or not _whole(charged) or not _whole(prior) or prior != known:
+            raise self.refuse(
+                event, f"recollects run {run}, whose last recovery gave no whole charged count of 0 or more"
+            )
+        if detail.get("prior_state") != "done" or not _count(charged) or not _count(prior) or prior != known:
             raise self.refuse(
                 event,
                 f"recollects run {run} from {detail.get('prior_state')!r} with {prior!r} charged attempts to "
@@ -342,20 +345,35 @@ class _Replay:
         self.done.discard(run)
         del self.ended_by[run]
 
-    def charged_before(self, run: str) -> int | None:
+    def charged_before(self, event: Mapping[str, Any], run: str) -> int | None:
         """The run's charged attempts as its events give them now: the count its last recovery set (0 for a run never
         recovered) and the charged attempts counted for each lease issued since. Every lease the run had at a recovery
         had a final count (`recoverrun`, condition 2b), so none of them moves it afterwards. None: the last recovery
-        gave no whole count."""
-        base = self.base.get(run, 0)
-        if base is None:
+        gave no whole count of 0 or more. A lease whose `charged_added` is not one is refused here, naming it: only a
+        recollect reads the column."""
+        total = self.base.get(run, 0)
+        if total is None:
             return None
-        return base + sum(self.facts.leases[lease_id].charged_added for lease_id in self.since.get(run, ()))
+        for lease_id in self.since.get(run, ()):
+            added = self.facts.leases[lease_id].charged_added
+            if not _count(added):
+                raise self.refuse(
+                    event,
+                    f"recollects run {run}, whose lease {lease_id} holds {added!r} as its charged_added, not a whole "
+                    "number of 0 or more",
+                )
+            total += added
+        return total
 
 
 def _whole(value: object) -> bool:
     """A whole number as JSON gives it: `true` equals 1 and `1.0` equals 1 to Python's ==, and neither is one."""
     return type(value) is int
+
+
+def _count(value: object) -> bool:
+    """A charged count as the ledger writes one: a whole number (as `_whole`) of 0 or more."""
+    return type(value) is int and value >= 0
 
 
 def _is_lease(found: object, expected: int | None) -> bool:
@@ -381,7 +399,7 @@ def _replay(facts: LedgerFacts, events: list[Mapping[str, Any]], where: object) 
             )
         if key in replay.recovered:  # its last event is a recovery and no lease since: the row is what it left
             seq, charged = replay.recovered[key]
-            if run.state != "pending" or not _whole(charged) or run.charged != charged:
+            if run.state != "pending" or not _count(charged) or run.charged != charged:
                 raise LedgerRefused(
                     f"{where}: run {key} is {run.state} with {run.charged} charged attempts, but its last event "
                     f"({seq}) is a recovery that put it back to pending with {charged!r}: the ledger's tables are "

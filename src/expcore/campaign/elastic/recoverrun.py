@@ -74,7 +74,9 @@ source of 4, 5 and the working copy of 4 among them):
    completion ended `done`: the attempt that counted;
 3. N is a whole number with 0 <= N < `max_attempts`, not below the run's charged count now and not above that count
    plus the number of the run's `counted` leases: a recollect keeps the count (a successful attempt added none) or
-   counts the lost attempt too, and never lowers it;
+   counts the lost attempt too, and never lowers it; and the leases table has the column `charged_added`, which the
+   merge's replay recomputes the run's count from: a ledger made before the column is refused, as the replay could not
+   check the event the verb would write;
 6. the run is one of the keys of the list file.
 
 The change is the one above, and the event's rule is `recollect`: its detail is that of the other rules (its
@@ -238,8 +240,16 @@ def _refuse_a_count(config: LedgerConfig, run: sqlite3.Row, run_key: str, charge
 def _refuse_a_recollect_count(
     db: sqlite3.Connection, config: LedgerConfig, run: sqlite3.Row, run_key: str, charged: int
 ) -> None:
-    """Condition 3 of the recollect rule: N is below `max_attempts`, not below the run's count and not above that count
-    plus the number of the run's counted leases."""
+    """Condition 3 of the recollect rule: the ledger's leases have the column `charged_added` (the merge's replay
+    recomputes the run's count from it, and would refuse the event of a ledger that has not), and N is below
+    `max_attempts`, not below the run's count and not above that count plus the number of the run's counted leases."""
+    if "charged_added" not in {column["name"] for column in db.execute("PRAGMA table_info(leases)")}:
+        raise refused(
+            3,
+            "charged count",
+            f"the ledger predates the column charged_added of its leases, so the charged count of the recollect of run "
+            f"{run_key} cannot be checked when the merge's replay reads it: recover-run --recollect is refused",
+        )
     counted = db.execute("SELECT COUNT(*) FROM leases WHERE run_key=? AND state='counted'", (run_key,)).fetchone()[0]
     if not 0 <= charged < config.max_attempts or not run["charged"] <= charged <= run["charged"] + counted:
         raise refused(
