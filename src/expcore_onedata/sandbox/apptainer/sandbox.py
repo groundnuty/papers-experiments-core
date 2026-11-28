@@ -1293,7 +1293,7 @@ class ApptainerSandbox:
         with self._stop_lock, self._fetch_lock:
             try:
                 ready = FETCH.not_ready(self._collected and not self._execs, self._stopped)
-                return FETCH.fetch(
+                return FETCH.fetch_one(
                     path, base, refused=ready, copy=self._fetch_copy,
                     token=self.spec.token.reveal() if self.spec.token is not None else "",
                 )  # fmt: skip
