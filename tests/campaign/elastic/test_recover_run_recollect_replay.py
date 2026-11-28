@@ -353,3 +353,14 @@ def test_the_replay_refuses_a_recovered_run_with_no_lease_since_whose_row_is_not
     sql(found.path, statement, found.run_key)
     with pytest.raises(LedgerRefused, match=r"its last event \(\d+\) is a recovery that put it back to pending with 1"):
         _facts(found)
+
+
+def test_a_ledger_made_before_the_column_charged_added_still_replays_as_it_did_when_no_recollect_is_in_it(tmp_path):
+    """The replay reads `charged_added` only to check a recollect: a ledger without the column is read as before, its
+    leases' counts as 0."""
+    found = lost_run(tmp_path)
+    _recover(found, charged=1)
+    sql(found.path, "ALTER TABLE leases DROP COLUMN charged_added")
+    facts = _facts(found)
+    assert {lease.charged_added for lease in facts.leases.values()} == {0}
+    assert facts.runs[found.run_key].state == "pending"

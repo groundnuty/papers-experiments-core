@@ -219,6 +219,7 @@ def _run_row(row: Any) -> RunRow:
 
 def _lease_row(row: Any) -> LeaseRow:
     completion = None if row["completion"] is None else json.loads(row["completion"])
+    columns = row.keys()  # a sqlite3.Row: `in` on the row itself looks at its values, not its columns
     return LeaseRow(
         row["id"],
         row["run_key"],
@@ -230,7 +231,7 @@ def _lease_row(row: Any) -> LeaseRow:
         row["grant_micro"],
         row["charge_micro"],
         completion,
-        charged_added=row["charged_added"],
+        charged_added=row["charged_added"] if "charged_added" in columns else 0,  # a ledger before the column
     )
 
 
