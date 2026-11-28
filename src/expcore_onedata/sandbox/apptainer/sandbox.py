@@ -4,7 +4,7 @@ helper processes on the node, over an injectable `NodeOps` (O56).
 
 `ApptainerSandbox` is the platform layer's `Sandbox` (`api.py`), and also what `SandboxPlatform` (`provider.py`) and the
 code tool call of a sandbox beyond that protocol: `start`/`begin`/`abandon`, `exec`, `mark_run_start`, `collect`,
-`stop`, `metadata`, `record`, `read_only_inputs`, `settle_deadline`, `gate_refusals`, `served_bytes`,
+`fetch`, `stop`, `metadata`, `record`, `read_only_inputs`, `settle_deadline`, `gate_refusals`, `served_bytes`,
 `mount_io_mode`, `session_kinds`, `session_ends`, `teardown_left`, `keep_evidence`, `stopped`, `tool_server_process`;
 for the egress instrument (`expcore.egress.EgressLog`) `egress_log`, `egress_declaration` and `egress_nonce`; for the
 read-log instrument (`expcore_onedata.readlog.ReadLog`) `read_log`, `readlog_nonce` and `readlog_expected_peer_uid`; for
@@ -82,6 +82,7 @@ from expcore_onedata.sandbox import (
     tokenfiles,
 )
 from expcore_onedata.sandbox import deadline as DL
+from expcore_onedata.sandbox import fetch as FETCH
 from expcore_onedata.sandbox import termination as TERM
 from expcore_onedata.sandbox.api import (
     DataPathMode,
@@ -152,6 +153,10 @@ class ApptainerSandbox:
 
     _own_scan: dict[str, Any] | None = None  # the facts of the agent node's names in the gate's scan (O73)
     _own: OwnNames = OwnNames()  # what the agent node says of its own names, asked once at the start's checks (O73)
+    _collected = False  # a collection succeeded and no cell ran since: what `fetch` waits for
+    _execs = 0  # execs under way: a fetch meanwhile is refused
+    _exec_generation = 0  # one more at each exec's start and end: a collection compares it with what it noted first
+    _collections = 0  # collections under way: one that ends while another runs makes nothing fetchable
 
     def __init__(
         self,
@@ -200,6 +205,7 @@ class ApptainerSandbox:
         self._phase = threading.Lock()
         self._agent_began, self._steps_running, self._refusals_seen = False, 0, 0
         self._stopped, self._stop_lock = True, threading.Lock()
+        self._fetch_lock = threading.Lock()  # held by a fetch throughout; by `exec` and `collect` only to change state
         self._abandoned = threading.Event()
         self._created, self._created_lock = 0, threading.Lock()
         # held by a mount restore for the whole of it, and by a stop around its teardown: the teardown never runs beside
@@ -912,6 +918,8 @@ class ApptainerSandbox:
             raise SandboxError("the sandbox is not running")
         self._cells.refuse_while_restoring()  # an aborted mount not yet restored: a cell would read a dead directory
         self._enter(record)
+        with self._fetch_lock:  # after a fetch under way; a cell, its start and its end, voids a collection for a fetch
+            self._collected, self._execs, self._exec_generation = False, self._execs + 1, self._exec_generation + 1
         try:
             try:
                 res = self._cells.run(code, timeout_s, record=record)
@@ -924,6 +932,8 @@ class ApptainerSandbox:
             if not record:
                 self._record_step(res)
         finally:
+            with self._fetch_lock:
+                self._collected, self._execs, self._exec_generation = False, self._execs - 1, self._exec_generation + 1
             if not record:
                 with self._phase:
                     self._steps_running -= 1
@@ -1250,13 +1260,71 @@ class ApptainerSandbox:
     def collect(self, dest_dir: str | Path, outputs: Sequence[str] = ()) -> dict[str, Any]:
         """Stop what of the agent's still runs, then copy out the run's evidence and the named files of /work
         (`collect.Collection`)."""
-        self.settle_deadline()
-        self._refuse_if_ended()
+        with self._fetch_lock:  # after a fetch under way; the cells' generation noted before the quiesce
+            self._collected, self._collections, generation = False, self._collections + 1, self._exec_generation
         try:
-            return self.collection.run(Path(dest_dir), outputs)
-        except BaseException:
-            self.keep_evidence = True
-            raise
+            self.settle_deadline()
+            self._refuse_if_ended()
+            try:
+                result = self.collection.run(Path(dest_dir), outputs)
+                self._fetchable_after(generation)
+                return result
+            except BaseException:
+                self.keep_evidence = True
+                raise
+        finally:
+            with self._fetch_lock:
+                self._collections -= 1
+
+    def _fetchable_after(self, generation: int) -> None:
+        """A collection that ended makes the run fetchable only when no cell began or ended since the cells' generation
+        it noted before its quiesce, none runs, and no other collection runs (`fetch.py`)."""
+        with self._fetch_lock:
+            self._collected = generation == self._exec_generation and not self._execs and self._collections == 1
+
+    def fetch(self, path: str, base: str | Path) -> Path | None:
+        """One file the agent left under /tmp, or under /work outside /work/output, copied to `base` after the
+        collection and before the stop (`fetch.py`); None when it cannot be, the reason in `base/fetched.jsonl`. The
+        copy is the collection's (`copyout`, never following a link), from the run's `tmp/` (every cell's /tmp) or its
+        `work/`, or with `work_disk = "image"` out of the image by the collection's own execs (`_fetch_copy`). The
+        collection showed every process of the run's cells gone, no `exec` or `collect` begins while the fetch runs and
+        none may be under way, and the run's directory stays until the teardown. The harness's own failure raises
+        `InfraError` of kind `output_collection` and keeps the run, as a failed collection does."""
+        with self._stop_lock, self._fetch_lock:
+            try:
+                ready = FETCH.not_ready(self._collected and not self._execs, self._stopped)
+                return FETCH.fetch_one(
+                    path, base, refused=ready, copy=self._fetch_copy,
+                    token=self.spec.token.reveal() if self.spec.token is not None else "",
+                )  # fmt: skip
+            except Exception:
+                self.keep_evidence = True  # a source is never deleted after a failed copy
+                raise
+
+    def _fetch_copy(
+        self, place: str, rel: str, dst: Path, accepted: Callable[[], None], made: Callable[[int, int], None]
+    ) -> bool:
+        """`fetch`'s copy of one file: /tmp with copyout's rules as the run's other trees of the harness's own (no mode
+        given back), /work as the collection copies it (`restore_locked`): out of the image through the collection's own
+        execs of it (`collect.Collection.image_host`), into its staging directory, then placed at `dst` as a file
+        created anew (`fetch.place`), never moved over what another put there."""
+        if place == FETCH.TMP:
+            cap = self.s.limits.tmp_bytes
+            return FETCH.copy_one(self.node, self.dir / "tmp", rel, dst, accepted=accepted, made=made, max_bytes=cap)
+        cap = self.s.limits.work_disk_bytes
+        if self.work_image:
+            with self.collection.image_host() as (host, staging):  # the collection's own execs of the image
+                copy = staging / "work" / rel
+                root = Path(workdisk.CELL_WORK)
+                if not FETCH.copy_one(
+                    host, root, rel, copy, accepted=accepted, made=None, max_bytes=cap, restore_locked=True
+                ):
+                    return False
+                FETCH.place(copy, dst, made)
+                return True
+        return FETCH.copy_one(
+            self.node, self.dir / "work", rel, dst, accepted=accepted, made=made, max_bytes=cap, restore_locked=True
+        )
 
     def metadata(self) -> dict[str, Any]:
         """The facts of the run for its record. Never a secret: the token is in none of them."""
