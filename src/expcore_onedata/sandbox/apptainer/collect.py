@@ -23,9 +23,10 @@ token like the rest of the evidence.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
-from collections.abc import Callable, Sequence
+from collections.abc import Iterator, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -135,14 +136,17 @@ class Collection:
             raise kinds.collection_error("the run's outputs", str(failed)) from None
         return {rel: copied[rel] is not None for rel in outputs}
 
-    def _image_outputs(
-        self, dest: Path, outputs: Sequence[str], *, check: Callable[[workdisk.ImageCopyHost], bool] | None = None
-    ) -> dict[str, dict[str, int] | None]:
-        """The named outputs out of the run's image (`workdisk.collect`): the copy helper in one-shot execs of the image
-        that bind its `/work` and the run's staging directory and carry a tag of their own, never the run's, which the
-        watch would kill them by (`workdisk.COPY_TAG`), each after the image is checked (O13); the staging directory is
-        removed whatever happens. `check`, a fetch's (`fetch.precheck`), lists the image through the same execs before
-        anything is copied: False is every output absent, and it raises what the collection's copy raises."""
+    def _image_outputs(self, dest: Path, outputs: Sequence[str]) -> dict[str, dict[str, int] | None]:
+        """The named outputs out of the run's image (`workdisk.collect`), through `image_host`."""
+        with self.image_host() as (host, staging):
+            return workdisk.collect(host, staging, dest / "work", outputs, max_bytes=self.box.s.limits.work_disk_bytes)
+
+    @contextlib.contextmanager
+    def image_host(self) -> Iterator[tuple[workdisk.ImageCopyHost, Path]]:
+        """The copy helper's host over the run's image, and its staging directory: the helper in one-shot execs of the
+        image that bind its `/work` and the run's staging directory and carry a tag of their own, never the run's, which
+        the watch would kill them by (`workdisk.COPY_TAG`), each after the image is checked (O13); the staging directory
+        is removed whatever happens. A fetch copies through it too (`ApptainerSandbox._fetch_copy`)."""
         box = self.box
         staging = box.dir / "export"
         runs.remove_tree(staging)
@@ -155,9 +159,7 @@ class Collection:
                                                  workdisk.copy_env(box.sid), command),
         )  # fmt: skip
         try:
-            if check is not None and not check(host):
-                return dict.fromkeys(outputs)
-            return workdisk.collect(host, staging, dest / "work", outputs, max_bytes=box.s.limits.work_disk_bytes)
+            yield host, staging
         finally:
             _remove(staging)
 
