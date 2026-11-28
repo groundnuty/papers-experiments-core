@@ -470,10 +470,12 @@ def test_a_freeze_the_cgroup_does_not_show_is_the_harness_s_failure_and_thawed(w
     try:
         (agent_tmp(world, sbx, proc) / "result.json").write_bytes(CONTENT)
         world.host.pause_without_freezing = True
+        before = len(world.host.calls)
         base = tmp_path / "fetched"
         with pytest.raises(InfraError):
             sbx.fetch("/tmp/result.json", base)
-        assert world.host.calls[-1] == ("unpaused", sbx.names.agent)
+        assert ("unpaused", sbx.names.agent) in world.host.calls[before:]
+        assert world.host.containers[sbx.names.agent].paused is False
         assert sorted(p.name for p in base.iterdir()) == [FETCH.RECORD]
     finally:
         world.host.pause_without_freezing = False
@@ -502,6 +504,25 @@ def test_a_thaw_that_fails_or_leaves_it_paused_fails_the_fetch_and_drops_the_cop
         assert failed.value.kind == "output_collection"
         assert not (base / "tmp" / "result.json").exists()
         assert outcome(base).startswith("failed:")
+        assert sbx.keep_evidence is True
+    finally:
+        agent.paused = False
+        sbx.keep_evidence = False
+        sbx.stop()
+
+
+def test_a_container_left_paused_fails_a_refused_fetch_too(world, proc, tmp_path):
+    """The fetch's thaw is checked on every way out: a refused file (a link, the agent's doing) with an unpause after
+    which docker still says the container is paused is the harness's failure, never an ordinary None."""
+    sbx = collected(world)
+    agent = world.host.containers[sbx.names.agent]
+    try:
+        (agent_tmp(world, sbx, proc) / "result.json").symlink_to(tmp_path)
+        wrap_docker(world.host, lambda original, args: CmdResult(0, "") if args[0] == "unpause" else None)
+        base = tmp_path / "fetched"
+        with pytest.raises(InfraError) as failed:
+            sbx.fetch("/tmp/result.json", base)
+        assert failed.value.kind == "output_collection"
         assert sbx.keep_evidence is True
     finally:
         agent.paused = False
