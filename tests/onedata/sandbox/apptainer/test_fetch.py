@@ -5,11 +5,13 @@ rules (`copyout`) and recorded in `fetched.jsonl`."""
 import hashlib
 import json
 import os
+import threading
 from pathlib import Path
 
 import pytest
 from apptainer_support import LIMITS, TOKEN, make_settings, make_spec, start
 from fake_node import FakeNode
+from sandbox_support import after_first, is_listing
 
 from expcore.errors import InfraError
 from expcore_onedata.sandbox import copyout
@@ -67,7 +69,7 @@ def test_a_file_under_tmp_or_under_work_outside_the_output_is_copied_with_its_ha
 
 def test_a_file_of_the_work_image_is_copied_out_through_the_collection_s_execs(node, tmp_path):
     """With `work_disk = "image"`, /work is read through the copy helper in execs of the image, as the collection reads
-    it: checked from a listing first, then copied, and the staging directory removed."""
+    it: listed once and checked, then exactly what was listed copied, and the staging directory removed."""
     box = start(node, make_settings(tmp_path, work_disk="image"))
     try:
 
@@ -84,7 +86,7 @@ def test_a_file_of_the_work_image_is_copied_out_through_the_collection_s_execs(n
         got = box.fetch("/work/notes/result.json", base)
         assert got == base / "work" / "notes" / "result.json"
         assert got.read_bytes() == CONTENT
-        assert helper_ops(node)[before:] == ["list", "list", "copy"]
+        assert helper_ops(node)[before:] == ["list", "copy"]
         assert not (box.dir / "export").exists()
     finally:
         box.stop()
@@ -199,7 +201,7 @@ def test_a_failed_copy_is_the_harness_s_failure_and_keeps_the_run(node, tmp_path
         def mismatch(*args, **kwargs):
             raise copyout.CopyMismatch("a copy out of the sandbox is not what was listed")
 
-        monkeypatch.setattr(copyout, "copy_tree", mismatch)
+        monkeypatch.setattr(copyout, "_copy", mismatch)
         base = tmp_path / "fetched"
         with pytest.raises(InfraError) as failed:
             box.fetch("/tmp/result.json", base)
@@ -208,4 +210,72 @@ def test_a_failed_copy_is_the_harness_s_failure_and_keeps_the_run(node, tmp_path
         assert box.keep_evidence is True
     finally:
         box.keep_evidence = False
+        box.stop()
+
+
+def test_an_object_changed_after_its_listing_is_never_copied(node, tmp_path):
+    """The copy takes exactly the regular file the one listing showed: another object at that name by the time of the
+    copy fails the fetch as the harness's, and nothing is handed on."""
+    box = start(node, make_settings(tmp_path))
+    try:
+        tmp = box.dir / "tmp"
+        (tmp / "result.json").write_bytes(CONTENT)
+        box.collect(tmp_path / "evidence")
+
+        def swap():
+            (tmp / "other.json").write_bytes(CONTENT.upper())  # another inode (made while the first lives), same size
+            os.replace(tmp / "other.json", tmp / "result.json")
+
+        after_first(node, is_listing, swap)
+        base = tmp_path / "fetched"
+        with pytest.raises(InfraError) as failed:
+            box.fetch("/tmp/result.json", base)
+        assert failed.value.kind == "output_collection"
+        assert not (base / "tmp" / "result.json").exists()
+    finally:
+        box.keep_evidence = False
+        box.stop()
+
+
+def test_no_cell_begins_while_a_fetch_runs_and_a_fetch_while_one_runs_is_refused(node, tmp_path):
+    """A cell asked for while a fetch lists the file begins only after the fetch returns; a fetch asked for while a cell
+    runs, even one after a collection that ended meanwhile, is refused."""
+    box = start(node, make_settings(tmp_path))
+    try:
+        (box.dir / "tmp" / "result.json").write_bytes(CONTENT)
+        box.collect(tmp_path / "evidence")
+        base = tmp_path / "fetched"
+        ran: list[bool] = []  # whether the fetch had recorded its copy, its last step, when the cell began
+        seen: list[object] = []
+
+        def cell_handler(cell):
+            ran.append((base / FETCH.RECORD).exists() and outcome(base) == "copied")
+            box._collected = True  # a collection that ended while this cell ran
+            seen.append(box.fetch("/tmp/result.json", tmp_path / "during"))
+            return CmdResult(0, "")
+
+        node.cell_handler = cell_handler
+        cell = threading.Thread(target=box.exec, args=("print(1)", 30))
+        after_first(node, is_listing, cell.start)
+        got = box.fetch("/tmp/result.json", base)
+        cell.join(30)
+        assert got == base / "tmp" / "result.json"
+        assert ran == [True]
+        assert seen == [None]
+        assert outcome(tmp_path / "during") == f"refused:{FETCH.NOT_COLLECTED}"
+        assert box.fetch("/tmp/result.json", tmp_path / "again") is None
+    finally:
+        box.stop()
+
+
+def test_an_absent_file_of_the_work_image_makes_nothing_under_the_base(node, tmp_path):
+    box = start(node, make_settings(tmp_path, work_disk="image"))
+    try:
+        box.collect(tmp_path / "evidence", ["output"])
+        base = tmp_path / "fetched"
+        assert box.fetch("/work/notes/missing.json", base) is None
+        assert outcome(base) == "absent"
+        assert sorted(p.name for p in base.iterdir()) == [FETCH.RECORD]
+        assert not (box.dir / "export").exists()
+    finally:
         box.stop()

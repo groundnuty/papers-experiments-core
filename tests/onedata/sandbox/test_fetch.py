@@ -2,22 +2,25 @@
 collection by the collection's own rules (`copyout`), with the container frozen, and recorded in `fetched.jsonl`.
 
 The agent's /tmp is the container's own tmpfs, which the host reaches through `/proc/<init>/root/tmp`: here a directory
-of the test's own stands for it (`FETCH.PROC`), and the copy helper runs for real on it, as this user.
+of the test's own stands for it (`FETCH.PROC`), with the init's `cgroup` beside it, and the copy helper runs for real on
+it, as this user, pinning the process as it does as root.
 """
 
 import hashlib
 import json
 import os
+import threading
 from pathlib import Path
 
 import pytest
-from sandbox_support import TOKEN, after_first, fail_copies, is_copy, make_spec, start_options
+from sandbox_support import TOKEN, after_first, fail_copies, is_copy, is_listing, make_spec, start_options
 
 from expcore.errors import InfraError
 from expcore_onedata.sandbox import copyout
 from expcore_onedata.sandbox import fetch as FETCH
 from expcore_onedata.sandbox import teardown as TD
 from expcore_onedata.sandbox.api import FileFetch
+from expcore_onedata.sandbox.hostops import CmdResult
 from expcore_onedata.sandbox.sandbox import DockerSandbox
 
 CONTENT = b'{"answer": 42}\n'
@@ -36,12 +39,25 @@ def proc(world, monkeypatch) -> Path:
     return root
 
 
-def agent_tmp(world, sbx, proc: Path) -> Path:
-    """The agent container's /tmp as the host reaches it through its init's root."""
-    pid = TD._inspect(world.host, sbx.names.agent, TD.WAITS)["pid"]
-    tmp = proc / str(pid) / "root" / "tmp"
+def agent_tmp(world, sbx, proc: Path, cgroup: str = "0::/system.slice/docker-{id}.scope\n") -> Path:
+    """The agent container's /tmp as the host reaches it through its init's root, and the init's `cgroup` (by default
+    cgroup v2 under docker's systemd driver, naming the container)."""
+    agent = TD._inspect(world.host, sbx.names.agent, TD.WAITS)
+    tmp = proc / str(agent["pid"]) / "root" / "tmp"
     tmp.mkdir(parents=True)
+    (proc / str(agent["pid"]) / "cgroup").write_text(cgroup.format(id=agent["id"]), encoding="utf-8")
     return tmp
+
+
+def wrap_docker(host, answer):
+    """Put `answer(original, args)` around the host's `docker`: its result, or None for the original's."""
+    original = host.docker
+
+    def docker(*args, **kwargs):
+        got = answer(original, args)
+        return original(*args, **kwargs) if got is None else got
+
+    host.docker = docker
 
 
 def collected(world, level="isolated"):
@@ -147,7 +163,7 @@ def test_an_absent_file_is_none_and_recorded_absent(world, proc, tmp_path):
         base = tmp_path / "fetched"
         assert sbx.fetch("/tmp/missing.json", base) is None
         assert records(base) == [{"path": "/tmp/missing.json", "outcome": "absent", "bytes": None, "sha256": None}]
-        assert not (base / "tmp" / "missing.json").exists()
+        assert sorted(p.name for p in base.iterdir()) == [FETCH.RECORD]  # no directory made for it
     finally:
         sbx.stop()
 
@@ -198,7 +214,7 @@ def test_what_cannot_be_copied_safely_is_none_and_recorded_with_why_and_nothing_
         base = tmp_path / "fetched"
         assert sbx.fetch(path, base) is None
         assert outcome(base) == f"refused:{what}"
-        assert not (base / "tmp").exists() or not any(p.is_file() for p in (base / "tmp").rglob("*"))
+        assert sorted(p.name for p in base.iterdir()) == [FETCH.RECORD]  # nothing copied, no directory made
         assert SECRET not in (base / FETCH.RECORD).read_text(encoding="utf-8")
         assert sbx.keep_evidence is False
     finally:
@@ -268,21 +284,360 @@ def test_before_the_collection_after_a_cell_since_and_after_the_stop_a_fetch_is_
 
 
 def test_a_copy_that_holds_the_token_is_removed_and_none_and_the_record_never_holds_it(world, proc, tmp_path):
-    """A secret is never evidence: a copy holding the data-path token is removed and the fetch returns None; a path
-    holding the token is withheld from the record."""
+    """A secret is never evidence: a copy holding the data-path token is removed and the fetch returns None."""
     sbx = collected(world, "via-gate")
     try:
         tmp = agent_tmp(world, sbx, proc)
         (tmp / "result.json").write_bytes(b"x" * (FETCH.CHUNK - 3) + TOKEN.encode() + b"\n")  # across two chunks
-        (tmp / TOKEN).write_bytes(CONTENT)
         base = tmp_path / "fetched"
         assert sbx.fetch("/tmp/result.json", base) is None
         assert not (base / "tmp" / "result.json").exists()
-        assert outcome(base) == "refused:it holds the data-path token"
-        assert sbx.fetch(f"/tmp/{TOKEN}", base) == base / "tmp" / TOKEN
-        assert records(base)[-1]["path"] == FETCH.WITHHELD
+        assert outcome(base) == f"refused:{FETCH.CONTENT_HELD}"
         assert TOKEN not in (base / FETCH.RECORD).read_text(encoding="utf-8")
     finally:
+        sbx.stop()
+
+
+@pytest.mark.parametrize("name", [TOKEN, f"before-{TOKEN}-after"])
+def test_a_path_that_holds_the_token_is_refused_before_anything_is_listed_or_made(world, proc, tmp_path, name):
+    """A requested path that holds the data-path token is refused before anything is listed or made under the base (no
+    directory or file named by it), and the record withholds the path."""
+    sbx = collected(world, "via-gate")
+    try:
+        (agent_tmp(world, sbx, proc) / name).write_bytes(CONTENT)
+        before = len(world.host.calls)
+        base = tmp_path / "fetched"
+        assert sbx.fetch(f"/tmp/{name}", base) is None
+        assert records(base) == [
+            {"path": FETCH.WITHHELD, "outcome": f"refused:{FETCH.PATH_HELD}", "bytes": None, "sha256": None}
+        ]
+        assert sorted(p.name for p in base.iterdir()) == [FETCH.RECORD]
+        assert TOKEN not in (base / FETCH.RECORD).read_text(encoding="utf-8")
+        assert world.host.calls[before:] == []  # nothing listed, nothing frozen
+    finally:
+        sbx.stop()
+
+
+def test_a_token_bearing_copy_that_cannot_be_removed_is_the_harness_s_failure(world, proc, tmp_path, monkeypatch):
+    """A copy that holds the token and cannot be removed is never left as an ordinary refusal: the fetch raises
+    `output_collection` and keeps the run's disks."""
+    sbx = collected(world, "via-gate")
+    base = tmp_path / "fetched"
+    try:
+        (agent_tmp(world, sbx, proc) / "result.json").write_bytes(b"prefix " + TOKEN.encode() + b" suffix\n")
+        scan = FETCH.scan
+
+        def scan_then_lock(path, token):
+            got = scan(path, token)
+            path.parent.chmod(0o500)  # the copy's directory refuses its removal
+            return got
+
+        monkeypatch.setattr(FETCH, "scan", scan_then_lock)
+        with pytest.raises(InfraError) as failed:
+            sbx.fetch("/tmp/result.json", base)
+        assert failed.value.kind == "output_collection"
+        assert outcome(base).startswith("failed:")
+        assert TOKEN not in (base / FETCH.RECORD).read_text(encoding="utf-8")
+        assert sbx.keep_evidence is True
+    finally:
+        if (base / "tmp").exists():
+            (base / "tmp").chmod(0o700)
+        sbx.keep_evidence = False
+        sbx.stop()
+
+
+@pytest.mark.parametrize(
+    "cgroup",
+    [
+        "12:pids:/docker/{id}\n11:memory:/docker/{id}\n0::/\n",  # cgroup v1, the cgroupfs driver
+        "0::/docker/{id}\n",  # cgroup v2, the cgroupfs driver
+        "0::/system.slice/docker-{id}.scope/inner\n",  # a cgroup below the container's
+    ],
+)
+def test_the_container_s_id_in_its_init_s_cgroup_is_accepted_on_each_layout(world, proc, tmp_path, cgroup):
+    sbx = collected(world)
+    try:
+        (agent_tmp(world, sbx, proc, cgroup) / "result.json").write_bytes(CONTENT)
+        base = tmp_path / "fetched"
+        assert sbx.fetch("/tmp/result.json", base) == base / "tmp" / "result.json"
+    finally:
+        sbx.stop()
+
+
+@pytest.mark.parametrize(
+    "cgroup",
+    [
+        "0::/system.slice/docker-" + "e" * 64 + ".scope\n",  # another container's (a pid given to another process)
+        "0::/user.slice/session-1.scope\n",  # a host process (a pid read in another PID namespace)
+        "0::/system.slice/docker-{id}.scopex\n",  # the id only inside a name
+        "0::/\n",  # a cgroup namespace that hides the path
+        "",
+    ],
+)
+def test_a_pid_whose_process_is_not_the_container_s_fails_the_fetch_and_reads_nothing(world, proc, tmp_path, cgroup):
+    """The copy helper pins the process the frozen container's inspection names and reads its `cgroup` through that
+    pin: a process that is not the container's (another one given the pid, or one of another PID namespace) is the
+    harness's failure, before its /tmp is listed; the container is thawed and the run's disks kept."""
+    sbx = collected(world)
+    try:
+        (agent_tmp(world, sbx, proc, cgroup) / "result.json").write_bytes(CONTENT)
+        base = tmp_path / "fetched"
+        with pytest.raises(InfraError) as failed:
+            sbx.fetch("/tmp/result.json", base)
+        assert failed.value.kind == "output_collection"
+        assert sorted(p.name for p in base.iterdir()) == [FETCH.RECORD]
+        assert outcome(base).startswith("failed:")
+        assert world.host.calls[-1] != ("paused", sbx.names.agent)
+        assert world.host.containers[sbx.names.agent].paused is False
+        assert sbx.keep_evidence is True
+    finally:
+        sbx.keep_evidence = False
+        sbx.stop()
+
+
+def test_the_helper_reaches_tmp_through_the_pinned_process_never_by_a_path_read_later(world, proc, tmp_path):
+    """The copy helper reaches /tmp from the pinned process's descriptor: a `root` that is not there is a failure,
+    never a path resolved again."""
+    sbx = collected(world)
+    try:
+        tmp = agent_tmp(world, sbx, proc)
+        (tmp / "result.json").write_bytes(CONTENT)
+        tmp.parent.rename(tmp.parent.with_name("gone"))
+        base = tmp_path / "fetched"
+        with pytest.raises(InfraError):
+            sbx.fetch("/tmp/result.json", base)
+        assert sorted(p.name for p in base.iterdir()) == [FETCH.RECORD]
+    finally:
+        sbx.keep_evidence = False
+        sbx.stop()
+
+
+def test_a_container_already_paused_is_refused_and_never_thawed_by_the_fetch(world, proc, tmp_path):
+    """A fetch thaws only what it paused: a container someone else paused fails the fetch as the harness's, and is
+    left paused."""
+    sbx = collected(world)
+    agent = world.host.containers[sbx.names.agent]
+    try:
+        (agent_tmp(world, sbx, proc) / "result.json").write_bytes(CONTENT)
+        agent.paused = True
+        before = len(world.host.calls)
+        base = tmp_path / "fetched"
+        with pytest.raises(InfraError) as failed:
+            sbx.fetch("/tmp/result.json", base)
+        assert failed.value.kind == "output_collection"
+        assert agent.paused is True
+        assert ("unpaused", sbx.names.agent) not in world.host.calls[before:]
+        assert not [c for c in world.host.calls[before:] if c[0] == "docker" and c[1] in ("pause", "unpause")]
+    finally:
+        agent.paused = False
+        sbx.keep_evidence = False
+        sbx.stop()
+
+
+@pytest.mark.parametrize("path", ["/tmp/result.json", "/work/notes/result.json"])
+def test_a_pause_that_fails_is_the_harness_s_failure_and_nothing_is_thawed(world, proc, tmp_path, path):
+    """A container that ends between the fetch's inspection and its pause is never copied unfrozen: the failed pause
+    raises, and no unpause is sent for what the fetch did not pause."""
+    sbx = collected(world)
+    agent = world.host.containers[sbx.names.agent]
+    try:
+        (agent_tmp(world, sbx, proc) / "result.json").write_bytes(CONTENT)
+        (sbx.dir / "work" / "notes").mkdir()
+        (sbx.dir / "work" / "notes" / "result.json").write_bytes(CONTENT)
+
+        def ended_first(original, args):
+            if args[0] == "pause":
+                agent.running = False
+                return CmdResult(1, "", "the container is not running")
+            return None
+
+        wrap_docker(world.host, ended_first)
+        before = len(world.host.calls)
+        base = tmp_path / "fetched"
+        with pytest.raises(InfraError) as failed:
+            sbx.fetch(path, base)
+        assert failed.value.kind == "output_collection"
+        assert not [c for c in world.host.calls[before:] if c[0] == "docker" and c[1] == "unpause"]
+        assert sorted(p.name for p in base.iterdir()) == [FETCH.RECORD]
+    finally:
+        agent.running = True
+        sbx.keep_evidence = False
+        sbx.stop()
+
+
+def test_a_freeze_the_cgroup_does_not_show_is_the_harness_s_failure_and_thawed(world, proc, tmp_path):
+    sbx = collected(world)
+    try:
+        (agent_tmp(world, sbx, proc) / "result.json").write_bytes(CONTENT)
+        world.host.pause_without_freezing = True
+        base = tmp_path / "fetched"
+        with pytest.raises(InfraError):
+            sbx.fetch("/tmp/result.json", base)
+        assert world.host.calls[-1] == ("unpaused", sbx.names.agent)
+        assert sorted(p.name for p in base.iterdir()) == [FETCH.RECORD]
+    finally:
+        world.host.pause_without_freezing = False
+        sbx.keep_evidence = False
+        sbx.stop()
+
+
+@pytest.mark.parametrize("thaw", ["fails", "leaves it paused"])
+def test_a_thaw_that_fails_or_leaves_it_paused_fails_the_fetch_and_drops_the_copy(world, proc, tmp_path, thaw):
+    """After the copy the fetch's pause must be undone: an unpause that fails, or one after which docker still says the
+    container is paused, is the harness's failure, and the copy is removed."""
+    sbx = collected(world)
+    agent = world.host.containers[sbx.names.agent]
+    try:
+        (agent_tmp(world, sbx, proc) / "result.json").write_bytes(CONTENT)
+
+        def stuck(original, args):
+            if args[0] == "unpause":
+                return CmdResult(1, "", "invented failure") if thaw == "fails" else CmdResult(0, "")
+            return None
+
+        wrap_docker(world.host, stuck)
+        base = tmp_path / "fetched"
+        with pytest.raises(InfraError) as failed:
+            sbx.fetch("/tmp/result.json", base)
+        assert failed.value.kind == "output_collection"
+        assert not (base / "tmp" / "result.json").exists()
+        assert outcome(base).startswith("failed:")
+        assert sbx.keep_evidence is True
+    finally:
+        agent.paused = False
+        sbx.keep_evidence = False
+        sbx.stop()
+
+
+def test_an_object_changed_after_its_listing_is_never_copied(world, proc, tmp_path):
+    """The copy takes exactly the regular file the fetch's one listing showed (its device, inode and size): another
+    object at that name by the time of the copy fails it as the harness's, and nothing is handed on."""
+    sbx = collected(world)
+    try:
+        tmp = agent_tmp(world, sbx, proc)
+        (tmp / "result.json").write_bytes(CONTENT)
+
+        def swap():
+            (tmp / "other.json").write_bytes(CONTENT.upper())  # another inode (made while the first lives), same size
+            os.replace(tmp / "other.json", tmp / "result.json")
+
+        after_first(world.host, is_listing, swap)
+        base = tmp_path / "fetched"
+        with pytest.raises(InfraError) as failed:
+            sbx.fetch("/tmp/result.json", base)
+        assert failed.value.kind == "output_collection"
+        assert not (base / "tmp" / "result.json").exists()
+    finally:
+        sbx.keep_evidence = False
+        sbx.stop()
+
+
+def test_no_cell_begins_while_a_fetch_runs(world, proc, tmp_path):
+    """A fetch holds every `exec` back until it is done: a cell asked for while the file is listed begins only after
+    the fetch returns, and then voids the collection for the next fetch."""
+    sbx = collected(world)
+    try:
+        (agent_tmp(world, sbx, proc) / "result.json").write_bytes(CONTENT)
+        base = tmp_path / "fetched"
+        ran: list[bool] = []  # whether the fetch had recorded its copy, its last step, when the cell began
+        world.host.exec_handler = lambda container, argv, stdin: (
+            ran.append((base / FETCH.RECORD).exists() and outcome(base) == "copied"),
+            CmdResult(0, ""),
+        )[1]
+        cell = threading.Thread(target=sbx.exec, args=("print(1)", 30))
+        after_first(world.host, is_listing, cell.start)
+        got = sbx.fetch("/tmp/result.json", base)
+        cell.join(30)
+        assert got == base / "tmp" / "result.json"
+        assert ran == [True]
+        assert sbx.fetch("/tmp/result.json", tmp_path / "again") is None
+        assert outcome(tmp_path / "again") == f"refused:{FETCH.NOT_COLLECTED}"
+    finally:
+        sbx.stop()
+
+
+def test_a_fetch_while_a_cell_runs_is_refused_even_after_a_collection_meanwhile(world, proc, tmp_path):
+    """A cell under way (an `exec` that began before a collection ended) makes a fetch refused, and its end voids the
+    collection for the next fetch."""
+    sbx = collected(world)
+    try:
+        (agent_tmp(world, sbx, proc) / "result.json").write_bytes(CONTENT)
+        base = tmp_path / "fetched"
+        seen: list[object] = []
+
+        def during(container, argv, stdin):
+            sbx._collected = True  # a collection that ended while this cell ran
+            seen.append(sbx.fetch("/tmp/result.json", base))
+            return CmdResult(0, "")
+
+        world.host.exec_handler = during
+        sbx.exec("print(1)", 30)
+        assert seen == [None]
+        assert outcome(base) == f"refused:{FETCH.NOT_COLLECTED}"
+        assert sbx.fetch("/tmp/result.json", base) is None
+        assert [r["outcome"] for r in records(base)] == [f"refused:{FETCH.NOT_COLLECTED}"] * 2
+    finally:
+        sbx.stop()
+
+
+def _symlinked(record: Path, tmp_path: Path) -> None:
+    record.symlink_to(tmp_path / "elsewhere.jsonl")
+
+
+def _hard_linked(record: Path, tmp_path: Path) -> None:
+    record.write_text("", encoding="utf-8")
+    os.link(record, tmp_path / "second-name.jsonl")
+
+
+def _a_fifo(record: Path, tmp_path: Path) -> None:
+    os.mkfifo(record)
+
+
+def _a_directory(record: Path, tmp_path: Path) -> None:
+    record.mkdir()
+
+
+@pytest.mark.parametrize("make", [_symlinked, _hard_linked, _a_fifo, _a_directory])
+@pytest.mark.parametrize("path", ["/tmp/missing.json", "/etc/passwd", "/tmp/result.json"])
+def test_a_fetch_that_cannot_be_recorded_is_the_harness_s_failure(world, proc, tmp_path, make, path):
+    """Each fetch is one line of the record or a failure: a record that is a link, has another link, is a FIFO (never
+    waited on) or a directory fails the fetch as the harness's, whatever its outcome would have been (absent, refused,
+    copied), and a copy is removed."""
+    sbx = collected(world)
+    try:
+        (agent_tmp(world, sbx, proc) / "result.json").write_bytes(CONTENT)
+        base = tmp_path / "fetched"
+        base.mkdir()
+        make(base / FETCH.RECORD, tmp_path)
+        with pytest.raises(InfraError) as failed:
+            sbx.fetch(path, base)
+        assert failed.value.kind == "output_collection"
+        assert not (base / "tmp" / "result.json").exists()
+        assert not (tmp_path / "elsewhere.jsonl").exists()
+        assert sbx.keep_evidence is True
+    finally:
+        sbx.keep_evidence = False
+        sbx.stop()
+
+
+def test_a_record_line_written_short_is_the_harness_s_failure(world, proc, tmp_path, monkeypatch):
+    sbx = collected(world)
+    try:
+        base = tmp_path / "fetched"
+        write = os.write
+
+        def short(descriptor, data):
+            if os.readlink(f"/proc/self/fd/{descriptor}").endswith(FETCH.RECORD):
+                return write(descriptor, data[:-1])
+            return write(descriptor, data)
+
+        monkeypatch.setattr(os, "write", short)
+        with pytest.raises(InfraError) as failed:
+            sbx.fetch("/etc/passwd", base)
+        monkeypatch.undo()
+        assert failed.value.kind == "output_collection"
+    finally:
+        sbx.keep_evidence = False
         sbx.stop()
 
 

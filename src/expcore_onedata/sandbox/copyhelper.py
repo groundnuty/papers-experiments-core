@@ -26,6 +26,13 @@ and `expect` (counted, so two names of one file are two entries), and a file is 
 copy is written through descriptors too, each entry created anew (`O_EXCL`), given to `uid:gid` with `fchown` and
 mode 0644 or 0755. Anything else (a link, a special file, an object the listing did not show, one missing) stops it
 with exit code 3; an OS error with 1. The caller removes what was written either way.
+
+`pin` (a fetch of a container's `/tmp`, `fetch.BehindRoot`, either operation): before anything is read, the process
+`pid` is pinned by a descriptor of its `/proc/<pid>` (a later process given that pid is never reached through it), its
+`cgroup` read through that descriptor must name the container's full id as a name of a path, `<id>` (the cgroupfs
+driver) or `docker-<id>.scope` (the systemd driver), on cgroup v1 or v2, and `under` is opened without following a link
+from the process's root, reached through the same descriptor; the operation then runs on that directory. A process that
+is not the container's (another one given the pid, a pid read in another PID namespace) stops it with exit code 3.
 """
 
 import json
@@ -52,6 +59,38 @@ KINDS = {
 
 class Mismatch(Exception):
     """The tree is not what the listing showed."""
+
+
+def pin(request):
+    """The request with its root the directory `under` of the pinned process's root, the helper's working directory
+    (the module's docstring); the request as it is without `pin`."""
+    pinned = request.get("pin")
+    if pinned is None:
+        return request
+    pid, container = pinned["pid"], pinned["container"]
+    if type(pid) is not int or pid <= 1:
+        raise Mismatch("the process to pin is not a pid")
+    if not isinstance(container, str) or len(container) != 64 or set(container) - set("0123456789abcdef"):
+        raise Mismatch("the container is not named by its full id")
+    process = os.open(os.path.join(pinned["proc"], str(pid)), NO_FOLLOW_DIR | os.O_CLOEXEC)
+    try:
+        with open(os.open("cgroup", os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=process), "rb") as handle:
+            lines = handle.read(1 << 16).decode("utf-8", "replace").splitlines()
+        names = {container, "docker-" + container + ".scope"}
+        if not any(names & set(line.split(":", 2)[2].split("/")) for line in lines if line.count(":") >= 2):
+            raise Mismatch("the pinned process is not the container's")
+        root = os.open("root", O_PATH | os.O_DIRECTORY | os.O_CLOEXEC, dir_fd=process)  # a magic link: followed
+    finally:
+        os.close(process)
+    try:
+        under = os.open(pinned["under"], NO_FOLLOW_DIR | os.O_CLOEXEC, dir_fd=root)
+    finally:
+        os.close(root)
+    try:
+        os.fchdir(under)
+    finally:
+        os.close(under)
+    return dict(request, root=".")
 
 
 def kind_of(mode):
@@ -271,6 +310,7 @@ def main():
     sys.setrecursionlimit(20000)
     more_descriptors()
     try:
+        request = pin(request)
         if operation == "list":
             listing(request, sys.stdout.buffer)
         elif operation == "copy":

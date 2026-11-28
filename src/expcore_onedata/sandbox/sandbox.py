@@ -167,6 +167,7 @@ class DockerSandbox:
     """The `Sandbox` of the platform layer, over docker. Build it with `start`; stop it with `stop` (or `with`)."""
 
     _collected = False  # a collection succeeded and no cell ran since: what `fetch` waits for
+    _execs = 0  # execs under way: a fetch meanwhile is refused
 
     def __init__(
         self,
@@ -223,6 +224,7 @@ class DockerSandbox:
         if config_sha256:  # the configuration is named by its hash in a record, never by a value in it (O12)
             self._meta["platform_config_sha256"] = config_sha256
         self._stopped, self._stop_lock = True, threading.Lock()
+        self._fetch_lock = threading.Lock()  # held by a fetch throughout; by `exec` and `collect` only to change state
         self._abandoned = (
             threading.Event()
         )  # set by `abandon`: the start thread is to stop creating things and clean up
@@ -1341,12 +1343,13 @@ class DockerSandbox:
         An exec not known to have completed, its program not delivered whole or its exit not recorded, that no timeout
         or kill explains, raises `completion.ExecIncomplete` (kind `sandbox`) naming why, a harness step's recorded
         first with its cause (O55): never a cell that ran and printed nothing."""
-        self._collected = False  # a cell after the collection voids it for a fetch
         self._refuse_if_ended()
         if self._cells is None or self._stopped:
             raise SandboxError("the sandbox is not running")
         self._cells.refuse_while_restoring()  # an aborted mount not yet restored: a cell would read a dead directory
         self._enter(record)
+        with self._fetch_lock:  # after a fetch under way; a cell voids the collection for a fetch (`fetch.py`)
+            self._collected, self._execs = False, self._execs + 1
         try:
             try:
                 res = self._cells.run(code, timeout_s, record=record)
@@ -1359,6 +1362,8 @@ class DockerSandbox:
             if not record:
                 self._record_step(res)
         finally:
+            with self._fetch_lock:
+                self._collected, self._execs = False, self._execs - 1
             if not record:
                 with self._phase:
                     self._steps_running -= 1
@@ -1790,7 +1795,8 @@ class DockerSandbox:
         cell's deadline stopped, or left with a process that outlived its kill, raises `InfraError("cell_unkillable")`
         (O34); after the mount's abort alone the outputs are collected as usual. A cell still running has its deadline
         settled first (`settle_deadline`), so none fires while the agent is frozen and its outputs are copied."""
-        self._collected = False
+        with self._fetch_lock:  # after a fetch under way
+            self._collected = False
         self.settle_deadline()
         self._refuse_if_ended(unless=(DL.MOUNT_ABORTED,))
         try:
@@ -1799,7 +1805,8 @@ class DockerSandbox:
                 log.error("processes left before collection: %s", state)
                 raise SandboxError("the agent's processes could not be shown stopped before collection")
             result = self._collect(Path(dest_dir), outputs)
-            self._collected = True
+            with self._fetch_lock:
+                self._collected = True
             return result
         except BaseException:
             self.keep_evidence = True
@@ -1810,40 +1817,84 @@ class DockerSandbox:
         collection and before the stop (`fetch.py`); None when it cannot be, the reason in `base/fetched.jsonl`. The
         copy is the collection's (`copyout`, as root, never following a link) with the agent's container frozen: from
         the host's disk for /work, through the init's root for /tmp (`_fetch_copy`); never `docker cp`, nothing run in
-        the container. The harness's own failure raises `InfraError` of kind `output_collection` and keeps the run's
-        disks, as a failed collection does."""
-        with self._stop_lock:
+        the container. No `exec` or `collect` begins while it runs, and none may be under way. The harness's own failure
+        raises `InfraError` of kind `output_collection` and keeps the run's disks, as a failed collection does."""
+        with self._stop_lock, self._fetch_lock:
             try:
+                ready = FETCH.not_ready(self._collected and not self._execs, self._stopped)
                 return FETCH.fetch(
-                    path, base, refused=FETCH.not_ready(self._collected, self._stopped), copy=self._fetch_copy,
+                    path, base, refused=ready, copy=self._fetch_copy,
                     token=self.spec.token.reveal() if self.spec.token else "",
                 )  # fmt: skip
             except Exception:
                 self.keep_evidence = True  # a source is never deleted after a failed copy
                 raise
 
-    def _fetch_copy(self, place: str, rel: str, dst: Path) -> bool:
-        """`fetch`'s copy of one file. /tmp is the container's own tmpfs, which the host reaches only through a process
-        of the container: the copy helper, as root, lists and copies `/proc/<init>/root/tmp`, the init's root in the
-        container's mount namespace, while the container is frozen. The init is shown the same before and after (the
-        container's id, pid and state, read by docker): a pid is never another process's while its own lives, and the
-        container's init does not end while the container runs, so the path named the agent's /tmp throughout."""
-        if place == FETCH.WORK:
-            with self._frozen():
+    def _fetch_copy(self, place: str, rel: str, dst: Path, accepted: Callable[[], None]) -> bool:
+        """`fetch`'s copy of one file, with the agent's container frozen by the fetch itself (`_fetch_frozen`). /tmp is
+        the container's own tmpfs, which the host reaches only through a process of the container: the copy helper, as
+        root, pins the init the frozen container's inspection names and reaches `tmp` from its root
+        (`fetch.BehindRoot`), so the copy reads the agent's /tmp or fails."""
+        with self._fetch_frozen(place) as state:
+            if place == FETCH.WORK:
                 return FETCH.copy_one(
-                    self.host, self.dir / "work", rel, dst, max_bytes=self.s.limits.work_disk_bytes, restore_locked=True
-                )
-        before = TD._inspect(self.host, self.names.agent, TD.WAITS)
-        if before is not None and before.get("unknown"):
-            raise SandboxError("the agent's container could not be inspected before its /tmp was copied")
+                    self.host, self.dir / "work", rel, dst, accepted=accepted, max_bytes=self.s.limits.work_disk_bytes,
+                    restore_locked=True,
+                )  # fmt: skip
+            host = FETCH.BehindRoot(self.host, state["pid"], state["id"])
+            root = FETCH.PROC / str(state["pid"]) / "root" / FETCH.TMP
+            return FETCH.copy_one(host, root, rel, dst, accepted=accepted, max_bytes=self.s.limits.tmp_bytes)
+
+    @contextlib.contextmanager
+    def _fetch_frozen(self, place: str) -> Iterator[dict[str, Any] | None]:
+        """A fetch's own freeze of the agent's container (never `_frozen`, which the collection keeps as it is): a
+        container that is not running has no /tmp (`fetch.Unavailable`), and its /work on the host's disk is read as is
+        (None), as `_frozen` reads it; one already paused is refused, never thawed; the fetch's pause must be shown in
+        the cgroup, then one inspection gives the id, the init's pid and its running and paused state the copy is made
+        with. After the copy an inspection must show it the same, still frozen; then it is thawed, and another must show
+        it the same and no longer paused. Anything else is the harness's failure (`SandboxError`); the caller removes the
+        copy."""
+        before = self._fetch_state()
         if before is None or not before["running"]:
-            raise FETCH.Unavailable("the agent's container is not running: its /tmp is gone")
-        root = FETCH.PROC / str(before["pid"]) / "root" / FETCH.TMP
-        with self._frozen():
-            there = FETCH.copy_one(FETCH.BehindRoot(self.host), root, rel, dst, max_bytes=self.s.limits.tmp_bytes)
-        if TD._inspect(self.host, self.names.agent, TD.WAITS) != before:
-            raise SandboxError("the agent's container changed while its /tmp was copied")
-        return there
+            if place == FETCH.TMP:
+                raise FETCH.Unavailable("the agent's container is not running: its /tmp is gone")
+            yield None
+            return
+        if before["paused"]:
+            raise SandboxError("the agent's container was already paused: a fetch thaws only what it paused")
+        paused = self.host.docker("pause", self.names.agent, check=False, timeout=60)
+        if paused.returncode != 0:
+            log.error("the agent's container was not paused for a fetch: %s", describe_stderr(paused.stderr))
+            raise SandboxError("the agent's container could not be frozen before a file was fetched")
+        try:
+            frozen = self._fetch_state() if self._cgroup_frozen(before["id"]) else None
+            if frozen is None or (frozen["id"], frozen["running"], frozen["paused"]) != (before["id"], True, True):
+                raise SandboxError("the agent's container could not be shown frozen before a file was fetched")
+            if frozen["pid"] <= 1:
+                raise SandboxError("the agent's container's init has no pid to reach its /tmp by")
+            yield frozen
+            if self._fetch_state() != frozen:
+                raise SandboxError("the agent's container changed while a file was fetched from it")
+        finally:
+            thawed = self.host.docker("unpause", self.names.agent, check=False, timeout=60)
+            if thawed.returncode != 0:
+                log.error("the agent's container could not be thawed after a fetch: %s", describe_stderr(thawed.stderr))
+                raise SandboxError("the agent's container could not be thawed after a file was fetched")
+        if self._fetch_state() != {**frozen, "paused": False}:
+            raise SandboxError("the agent's container changed while a file was fetched")
+
+    def _fetch_state(self) -> dict[str, Any] | None:
+        """The agent's container's id, init pid, and running and paused state, from one `docker inspect`; None when
+        docker says it does not exist; `SandboxError` when it cannot say."""
+        done = self.host.docker("inspect", self.names.agent, check=False, timeout=TD.WAITS.command_s)
+        info = hostops.inspect_from(done)
+        if info is None and done.returncode == 1 and re.search(r"no such (object|container)", done.stderr.lower()):
+            return None
+        state = (info or {}).get("State") or {}
+        running, paused = state.get("Running"), state.get("Paused")
+        if info is None or not isinstance(running, bool) or not isinstance(paused, bool):
+            raise SandboxError("the agent's container could not be inspected for a fetch")
+        return {"id": str(info.get("Id", "")), "pid": int(state.get("Pid") or 0), "running": running, "paused": paused}
 
     def _collect(self, dest: Path, outputs: Sequence[str]) -> dict[str, Any]:
         for rel in outputs:

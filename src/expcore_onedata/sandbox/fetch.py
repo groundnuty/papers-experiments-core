@@ -4,37 +4,44 @@
 A study's harness may find in a run's read log that the agent's script named its result at a path under `/tmp`, or under
 `/work` but outside the collected `/work/output`. `fetch(path, base)` copies that one file out, after `collect` and
 before `stop`: the run's files still exist, and nothing of the agent's runs (the collection quiesced it; an `exec` after
-the collection voids it for a fetch). It is collection only: no cell runs and nothing is added to the sandbox; the only
-processes are the collection's own copy helper (as root on Docker; as the driver on Apptainer, with `work_disk =
-"image"` in the collection's one-shot execs of the image, each mounting it anew as the collection's do); the only change
-to the run's files is the collection's own (on Apptainer, the owner's read bit given back to an entry of /work the agent
-locked, `copyhelper.py`); nothing of it goes in the run's metadata; and nothing of the agent's runs to observe it.
+the collection voids it for a fetch; no `exec` or `collect` begins while a fetch runs, and a fetch while an `exec` runs
+is refused). It is collection only: no cell runs and nothing is added to the sandbox; the only processes are the
+collection's own copy helper (as root on Docker; as the driver on Apptainer, with `work_disk = "image"` in the
+collection's one-shot execs of the image, each mounting it anew as the collection's do); the only change to the run's
+files is the collection's own (on Apptainer, the owner's read bit given back to an entry of /work the agent locked,
+`copyhelper.py`); nothing of it goes in the run's metadata; and nothing of the agent's runs to observe it.
 
 * `path` is the absolute path the agent saw, read lexically (`locate`): under `/tmp`, or under `/work` but not under
   `/work/output`; no empty, '.' or '..' name, no NUL, no name longer than `NAME_MAX` bytes and no path longer than
-  `copyout.MAX_PATH_BYTES`. Anything else is refused.
-* The copy is the collection's own (`copyout`): listed and checked first (`precheck`), so a link on the way or as the
-  file, a FIFO, socket or device, another file system, a file with another link, more bytes than the file system it lies
-  on holds (`work_disk_bytes` for /work, `tmp_bytes` for /tmp), and a directory are refused before anything is copied;
-  then copied by the copy helper, which never follows a link, and verified.
-* It lands at `base/tmp/<path under /tmp>` or `base/work/<path under /work>`, a new regular file: every directory under
-  `base` on its way is a directory, never a link, or is made with mode 0700 (`destination`); one that already exists is
+  `copyout.MAX_PATH_BYTES`. A path that holds the data-path token is refused before anything is made. Anything else is
   refused.
+* The copy is the collection's own (`copyout`), from one listing (`copy_one`): checked first (`precheck`), so a link on
+  the way or as the file, a FIFO, socket or device, another file system, a file with another link, more bytes than the
+  file system it lies on holds (`work_disk_bytes` for /work, `tmp_bytes` for /tmp), and a directory are refused before
+  anything is copied; then copied by the copy helper, which never follows a link and copies only the object listed (its
+  device, inode, kind and size), and verified.
+* It lands at `base/tmp/<path under /tmp>` or `base/work/<path under /work>`, a new regular file: every directory under
+  `base` on its way is a directory, never a link, or is made with mode 0700 once the file is found and accepted
+  (`destination`); one that already exists is refused. An absent or refused file makes nothing under `base` but the
+  record.
 * The copy is scanned for the data-path token, in one pass with its sha256: one that holds it is removed, and the fetch
-  returns None (a secret is never evidence, O05).
-* Each call appends one line to `base/fetched.jsonl` (`RECORD`): the path asked for (cut at `copyout.SHOWN_NAME_CHARS`,
-  withheld when it holds the token), its outcome (`copied`, `absent`, `refused:<why>` or `failed:<why>`), and for a copy
-  its bytes and sha256. A copy that cannot be recorded is removed.
+  returns None (a secret is never evidence, O05); one that cannot be removed is the harness's failure.
+* Each call appends one whole line to `base/fetched.jsonl` (`RECORD`, a regular file of one link, never through a link):
+  the path asked for (cut at `copyout.SHOWN_NAME_CHARS`, withheld when it holds the token), its outcome (`copied`,
+  `absent`, `refused:<why>` or `failed:<why>`), and for a copy its bytes and sha256. A fetch that cannot be recorded is
+  the harness's failure, and its copy is removed.
 
 What the agent did (no such file, a link, a special file, a directory) and a request that is not one (a path outside
 both, a link under `base`, a run not collected, or stopped) return None. The harness's own failure (a copy command that
-fails, a copy that is not what was listed, a container that cannot be frozen or changed under the copy) raises
+fails, a copy that is not what was listed, a container that cannot be frozen or thawed, was paused by another, or
+changed under the copy, a record that cannot be written) raises
 `InfraError` of kind `output_collection`, as the collection's does (`kinds.collection_error`). Log lines name no path of
 the agent's.
 """
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import logging
@@ -59,6 +66,8 @@ CHUNK = 1 << 20
 PROC = Path("/proc")
 DIRECTORY = "directory"
 WITHHELD = "<withheld: it holds the data-path token>"
+PATH_HELD = "the path holds the data-path token"
+CONTENT_HELD = "it holds the data-path token"
 NOT_COLLECTED = "the run is not collected"
 STOPPED = "the sandbox is stopped"
 
@@ -68,7 +77,8 @@ class Unavailable(SandboxError):
 
 
 def not_ready(collected: bool, stopped: bool) -> str | None:
-    """Why the run's files cannot be fetched now, or None: only after a collection and before the stop."""
+    """Why the run's files cannot be fetched now, or None: only after a collection and before the stop, no cell running
+    (`collected` is False while one runs)."""
     return STOPPED if stopped else None if collected else NOT_COLLECTED
 
 
@@ -90,16 +100,18 @@ def locate(path: object) -> tuple[str, str] | str:
     return parts[0], "/".join(parts[1:])
 
 
-def destination(base: Path, place: str, rel: str) -> Path | str:
-    """The new path of the copy under `base`, its directories made (0700), or why there is none: a link or anything but
-    a directory on its way under `base`, or something already at it. `OSError` when a directory cannot be made."""
+def destination(base: Path, place: str, rel: str, *, make: bool = False) -> Path | str:
+    """The new path of the copy under `base`, or why there is none: a link or anything but a directory on its way under
+    `base`, or something already at it. Only with `make` (once the file is accepted) is each missing directory made
+    (0700); `OSError` when one cannot be."""
     here = base
     for name in (place, *rel.split("/")[:-1]):
         here = here / name
         try:
             info = os.lstat(here)
         except FileNotFoundError:
-            os.mkdir(here, 0o700)
+            if make:
+                os.mkdir(here, 0o700)
             continue
         if not stat.S_ISDIR(info.st_mode):
             return "a link or a file on the way under the base"
@@ -108,11 +120,15 @@ def destination(base: Path, place: str, rel: str) -> Path | str:
 
 
 class BehindRoot:
-    """A host for `copyout` over a root only root can reach (a container's /tmp through /proc): the driver cannot tell
-    whether it exists, so it is taken to, and the copy helper, which runs as root, fails when it does not."""
+    """A host for `copyout` over a container's /tmp, which only root reaches, through its init's root: the driver
+    cannot tell whether it exists, so it is taken to. Every run of the copy helper pins the init first
+    (`copyhelper.pin`): `/proc/<pid>` held by a descriptor, the container's id shown in its `cgroup` read through it,
+    and `tmp` reached from its root through it, so a pid another process took is never followed; a process that is not
+    the container's fails the copy."""
 
-    def __init__(self, host: Any) -> None:
+    def __init__(self, host: Any, pid: int, container: str) -> None:
         self._host = host
+        self._pin = {"proc": str(PROC), "pid": pid, "container": container, "under": TMP}
 
     def exists(self, path: str | Path) -> bool:
         return True
@@ -120,50 +136,88 @@ class BehindRoot:
     def run(self, argv: Any, timeout_s: float, *, sudo: bool = False, input: str | None = None) -> Any:
         return self._host.run(argv, timeout_s, sudo=sudo, input=input)
 
+    def copy_helper(self, operation: str, request: dict[str, Any], timeout_s: float) -> Any:
+        return copyout._helper(self._host, operation, {**request, "pin": self._pin}, timeout_s)
 
-def precheck(host: Any, root: Path, rel: str, *, max_bytes: int, restore_locked: bool = False) -> bool:
-    """Whether `rel` of `root` is there to copy, from a listing checked as the collection checks one (`copyout.check`),
-    nothing copied yet; `copyout.UnsafeOutput` for what cannot be copied safely, a directory included."""
+
+def precheck(
+    host: Any, root: Path, rel: str, *, max_bytes: int, restore_locked: bool = False
+) -> copyout._Output | None:
+    """`rel` of `root` as one listing shows it, checked as the collection checks one (`copyout.check`), nothing copied
+    yet; None when it is absent; `copyout.UnsafeOutput` for what cannot be copied safely, anything but one regular file
+    included."""
     if not host.exists(root):
-        return False
+        return None
     entries = copyout.list_tree(host, root, restore_locked=restore_locked)
     outputs, refused = copyout.check(entries, [rel], max_bytes=max_bytes)
     if refused:
         raise copyout.UnsafeOutput(refused)
-    if outputs[rel].dirs:
+    out = outputs[rel]
+    if out.present and (out.dirs or out.files != 1):
         raise copyout.UnsafeOutput([copyout.Refusal(rel, DIRECTORY)])
-    return outputs[rel].present
+    return out if out.present else None
 
 
-def copy_one(host: Any, root: Path, rel: str, dst: Path, *, max_bytes: int, restore_locked: bool = False) -> bool:
-    """Copy the one regular file `rel` of `root` to the new path `dst` (`precheck`, then `copyout.copy_tree`, which
-    lists and checks again); whether it was there. Raises as `copy_tree` does."""
-    if not precheck(host, root, rel, max_bytes=max_bytes, restore_locked=restore_locked):
+def copy_one(
+    host: Any,
+    root: Path,
+    rel: str,
+    dst: Path,
+    *,
+    accepted: Callable[[], None],
+    max_bytes: int,
+    restore_locked: bool = False,
+) -> bool:
+    """Copy the one regular file `rel` of `root` to the new path `dst` from one listing (`precheck`), `accepted()`
+    called once it is found and accepted, before anything is written; the copy helper copies only the object listed
+    (its device, inode, kind and size, `copyout._copy`), and the copy is verified (`copyout.verify`). Whether it was
+    there; raises as `copyout.copy_tree` does."""
+    out = precheck(host, root, rel, max_bytes=max_bytes, restore_locked=restore_locked)
+    if out is None:
         return False
-    copied = copyout.copy_tree(host, root, [(rel, dst)], max_bytes=max_bytes, restore_locked=restore_locked)
-    return copied[rel] is not None
+    accepted()
+    copyout._copy(host, root, out, dst)
+    why = copyout.verify(dst, out)
+    if why is not None:
+        log.error("a fetched copy was refused after it was made: %s", why)
+        copyout._remove(host, dst)
+        raise copyout.CopyMismatch(f"a copy out of the sandbox is not what was listed: {why}")
+    return True
 
 
 def fetch(
-    path: object, base: str | Path, *, refused: str | None, copy: Callable[[str, str, Path], bool], token: str
+    path: object,
+    base: str | Path,
+    *,
+    refused: str | None,
+    copy: Callable[[str, str, Path, Callable[[], None]], bool],
+    token: str,
 ) -> Path | None:
     """The module's docstring: `refused` says why the run's files cannot be fetched now (`not_ready`); `copy(place, rel,
-    dst)` copies one file of the run (`copy_one`), returns whether it was there, raises `copyout.UnsafeOutput` or
-    `Unavailable` for a refusal and `SandboxError` for the harness's own failure."""
+    dst, accepted)` copies one file of the run (`copy_one`, which calls `accepted` before it writes), returns whether it
+    was there, raises `copyout.UnsafeOutput` or `Unavailable` for a refusal and `SandboxError` for the harness's own
+    failure."""
     base = Path(base)
-    where = locate(path) if refused is None else refused
-    if isinstance(where, str):
-        return _refused(base, path, where, token)
-    place, rel = where
     dst: Path | None = None
     try:
-        base.mkdir(parents=True, exist_ok=True)
+        held_in_path = bool(token) and isinstance(path, str) and token in path
+        where = refused or (PATH_HELD if held_in_path else locate(path))
+        if isinstance(where, str):
+            return _refused(base, path, where, token)
+        place, rel = where
         found = destination(base, place, rel)
         if isinstance(found, str):
             return _refused(base, path, found, token)
-        dst = found
+
+        def accepted() -> None:  # from here on, what is at `found` is this fetch's to remove
+            nonlocal dst
+            base.mkdir(parents=True, exist_ok=True)
+            if destination(base, place, rel, make=True) != found:
+                raise SandboxError("the fetch's destination changed under the base")
+            dst = found
+
         try:
-            there = copy(place, rel, dst)
+            there = copy(place, rel, found, accepted)
         except copyout.UnsafeOutput as unsafe:  # the agent's own doing
             return _refused(base, path, ", ".join(sorted({r.what for r in unsafe.refused})), token)
         except Unavailable as gone:
@@ -171,19 +225,20 @@ def fetch(
         if not there:
             _note(base, path, "absent", token)
             return None
-        size, digest, held = scan(dst, token)
+        size, digest, held = scan(found, token)
         if held:
-            _drop(dst)
-            return _refused(base, path, "it holds the data-path token", token)
-        if not _note(base, path, "copied", token, size=size, digest=digest):
-            raise SandboxError("the fetch could not be recorded")
-        return dst
+            if not _drop(found):
+                raise SandboxError("a fetched copy that holds the data-path token could not be removed")
+            return _refused(base, path, CONTENT_HELD, token)
+        _note(base, path, "copied", token, size=size, digest=digest)
+        return found
     except (SandboxError, OSError) as failed:
         if dst is not None:
             _drop(dst)
         why = describe_error(failed)
-        log.error("a fetch from /%s failed: %s", place, why)
-        _note(base, path, f"failed:{why}", token)
+        log.error("a fetch failed: %s", why)
+        with contextlib.suppress(SandboxError):  # a record that cannot be written is logged by `_note`; this raises
+            _note(base, path, f"failed:{why}", token)
         raise kinds.collection_error("a fetched file", why) from None
 
 
@@ -210,29 +265,34 @@ def _refused(base: Path, path: object, why: str, token: str) -> None:
 
 def _note(
     base: Path, path: object, outcome: str, token: str, *, size: int | None = None, digest: str | None = None
-) -> bool:
-    """Append the fetch's line to `base/fetched.jsonl` (never through a link); whether it was written."""
+) -> None:
+    """Append the fetch's whole line to `base/fetched.jsonl`, a regular file of one link opened never through a link
+    and never waiting on a FIFO; `SandboxError` when it cannot be."""
     shown = path[: copyout.SHOWN_NAME_CHARS] if isinstance(path, str) else None
     if token and isinstance(path, str) and token in path:
         shown = WITHHELD
     line = json.dumps({"path": shown, "outcome": outcome, "bytes": size, "sha256": digest}, sort_keys=True) + "\n"
+    data = line.encode()
+    flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
     try:
         base.mkdir(parents=True, exist_ok=True)
-        descriptor = os.open(
-            base / RECORD, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600
-        )
+        descriptor = os.open(base / RECORD, flags, 0o600)
         try:
-            os.write(descriptor, line.encode())
+            info = os.fstat(descriptor)
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                raise SandboxError("the fetch record is not a regular file of one link")
+            if os.write(descriptor, data) != len(data):
+                raise SandboxError("the fetch record took part of its line")
         finally:
             os.close(descriptor)
-    except OSError as error:
+    except (SandboxError, OSError) as error:
         log.error("a fetch could not be recorded: %s", describe_error(error))
-        return False
-    return True
+        raise SandboxError(f"the fetch could not be recorded ({describe_error(error)})") from None
 
 
-def _drop(path: Path) -> None:
-    """Remove a copy that is not handed on (the driver's own, a directory of it included); a failure is logged."""
+def _drop(path: Path) -> bool:
+    """Remove a copy that is not handed on (the driver's own, a directory of it included); whether it is gone. A
+    failure is logged."""
     try:
         if os.path.isdir(path) and not os.path.islink(path):
             shutil.rmtree(path)
@@ -240,6 +300,7 @@ def _drop(path: Path) -> None:
             path.unlink(missing_ok=True)
     except OSError as error:
         log.error("a fetched copy could not be removed: %s", describe_error(error))
+    return not os.path.lexists(path)
 
 
 __all__ = [
