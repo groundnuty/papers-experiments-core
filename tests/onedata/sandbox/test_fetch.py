@@ -441,9 +441,10 @@ def test_a_pid_whose_process_is_not_the_container_s_fails_the_fetch_and_reads_no
         sbx.stop()
 
 
-def test_the_helper_reaches_tmp_through_the_pinned_process_never_by_a_path_read_later(world, proc, tmp_path):
-    """The copy helper reaches /tmp from the pinned process's descriptor: a `root` that is not there is a failure,
-    never a path resolved again."""
+def test_a_process_root_that_is_gone_fails_the_fetch_as_the_harness_s(world, proc, tmp_path):
+    """A process root that is not there when the fetch runs fails it as the harness's failure, with its record kept.
+    (That the helper reads /tmp through the pinned descriptor rather than a path resolved again is not shown here: a
+    path read would fail too. A test that tells them apart needs the fake host to move the process mid-fetch.)"""
     sbx = collected(world)
     try:
         tmp = agent_tmp(world, sbx, proc)
@@ -922,3 +923,31 @@ def test_the_docker_sandbox_declares_fetch(world):
         assert isinstance(sbx, FileFetch)
     finally:
         sbx.stop()
+
+
+def test_a_directory_another_fetch_made_meanwhile_is_taken_as_made(tmp_path, monkeypatch):
+    """O99: two fetches under one missing directory of a shared base race to make it; the one whose mkdir finds it made
+    by the other takes it, as a directory, instead of failing as the harness's failure."""
+    real = os.mkdir
+
+    def made_by_another(path, mode=0o777):
+        real(path, mode)
+        raise FileExistsError(path)
+
+    monkeypatch.setattr(FETCH.os, "mkdir", made_by_another)
+    assert FETCH.destination(tmp_path, "tmp", "a/result.json", make=True) == tmp_path / "tmp" / "a" / "result.json"
+    assert (tmp_path / "tmp" / "a").is_dir()
+
+
+def test_a_file_put_where_a_directory_was_being_made_is_refused(tmp_path, monkeypatch):
+    """What another writer put at a missing directory's path between the check and the mkdir is checked as any other:
+    anything but a directory is refused."""
+
+    def a_file_instead(path, mode=0o777):
+        Path(path).write_bytes(b"")
+        raise FileExistsError(path)
+
+    monkeypatch.setattr(FETCH.os, "mkdir", a_file_instead)
+    assert (
+        FETCH.destination(tmp_path, "tmp", "a/result.json", make=True) == "a link or a file on the way under the base"
+    )

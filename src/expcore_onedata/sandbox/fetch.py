@@ -121,9 +121,13 @@ def destination(base: Path, place: str, rel: str, *, make: bool = False) -> Path
         try:
             info = os.lstat(here)
         except FileNotFoundError:
-            if make:
+            if not make:
+                continue
+            try:
                 os.mkdir(here, 0o700)
-            continue
+                continue
+            except FileExistsError:  # another fetch under the same base made it between the lstat and the mkdir
+                info = os.lstat(here)
         if not stat.S_ISDIR(info.st_mode):
             return "a link or a file on the way under the base"
     target = here / rel.rsplit("/", 1)[-1]
