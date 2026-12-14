@@ -77,9 +77,9 @@ def outcome(base: Path) -> str:
 
 
 def test_a_file_under_tmp_is_copied_from_the_frozen_container_with_its_bytes_and_hash_recorded(world, proc, tmp_path):
-    """A file the agent wrote under /tmp is copied to `base/tmp/<path>`, byte for byte, while the agent's container is
-    frozen; the record names the path asked for, the bytes and the copy's sha256. Nothing is run in the container and
-    `docker cp` is never used."""
+    """O99: A file the agent wrote under /tmp is copied to `base/tmp/<path>`, byte for byte, while the agent's
+    container is frozen; the record names the path asked for, the bytes and the copy's sha256. Nothing is run in the
+    container and `docker cp` is never used."""
     sbx = collected(world)
     try:
         tmp = agent_tmp(world, sbx, proc)
@@ -246,8 +246,8 @@ def _link_on_the_way(tmp: Path, outside: Path) -> None:
 def test_what_cannot_be_copied_safely_is_none_and_recorded_with_why_and_nothing_is_copied(
     world, proc, tmp_path, make, path, what
 ):
-    """A link (as the file or on its way), a FIFO, a directory or a file with another link is the agent's doing: the
-    fetch returns None, never raises, records why, copies nothing and never reads through a link."""
+    """O99: A link (as the file or on its way), a FIFO, a directory or a file with another link is the agent's doing:
+    the fetch returns None, never raises, records why, copies nothing and never reads through a link."""
     outside = tmp_path / "outside" / "private.txt"
     outside.parent.mkdir()
     outside.write_text(SECRET, encoding="utf-8")

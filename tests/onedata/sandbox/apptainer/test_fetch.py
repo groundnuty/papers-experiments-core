@@ -47,8 +47,8 @@ def helper_ops(node: FakeNode) -> list[str]:
 def test_a_file_under_tmp_or_under_work_outside_the_output_is_copied_with_its_hash_recorded(
     node, tmp_path, path, where
 ):
-    """A file of the run's `tmp/` (every cell's /tmp) or `work/` is copied to `base/<tmp|work>/<path>`, byte for byte,
-    and recorded with its bytes and sha256."""
+    """O99: A file of the run's `tmp/` (every cell's /tmp) or `work/` is copied to `base/<tmp|work>/<path>`, byte for
+    byte, and recorded with its bytes and sha256."""
     box = start(node, make_settings(tmp_path))
     try:
         rel = path.split("/", 2)[2]
