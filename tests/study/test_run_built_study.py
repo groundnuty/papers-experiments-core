@@ -239,6 +239,23 @@ def test_a_one_arm_estimate_clustering_by_an_attribute_a_task_lacks_is_refused_b
     assert not (loaded.root / "out").exists()
 
 
+def test_a_one_arm_estimate_s_cluster_that_one_task_lacks_is_refused_when_the_study_loads(tmp_path):
+    """#580: the same rule read from the files: a one-arm estimate in preregistration.toml clusters by an attribute
+    every task but one has, and load_study refuses it, naming the estimate, the attribute, the task and the study."""
+    root = make_copy(tmp_path, "descriptive-attribute-file")
+    study_toml = root / "study.toml"
+    text = study_toml.read_text(encoding="utf-8")
+    for task in ("lake", "river", "hill"):  # every task but dune
+        text = text.replace(f"[tasks.{task}]\n", f"[tasks.{task}]\nterrain = \"flat\"\n", 1)
+    study_toml.write_text(text, encoding="utf-8")
+    prereg = root / "preregistration.toml"
+    estimate = '\n[descriptives.accuracy-alone]\nconditions = ["baseline"]\noutcome = "accuracy"\ncluster = "terrain"\n'
+    prereg.write_text(prereg.read_text(encoding="utf-8") + estimate, encoding="utf-8")
+    pattern = r"descriptive 'accuracy-alone' clusters by 'terrain', which task 'dune' of tiny-study does not have"
+    with pytest.raises(ConfigError, match=pattern):
+        load_study(root)
+
+
 def test_c37_a_scheduler_kind_the_vocabulary_lacks_is_refused_naming_campaign_toml_and_the_key(tmp_path):
     """C37: the kinds the scheduler charges its own failures to must be known kinds."""
     loaded = load_study(make_copy(tmp_path, "scheduler-kind"))
