@@ -299,9 +299,10 @@ def _refuse_past_caps(
 
 def check_unit_caps(campaign: CampaignConfig) -> None:
     """Refuse a cap on a unit no model of the plan counts in: a misspelt unit would cap nothing (#580). A model's unit
-    is its `[endpoints.<model>] unit`, or its own key. The study's loader calls it after it has checked the plan's
-    models against the model table, so a misspelt model is named as that first."""
-    units = sorted({endpoint.unit for endpoint in campaign.endpoints.values()})
+    is its `[endpoints.<model>] unit`, or its own key. The study's loader calls it on the files as read, after it has
+    checked the plan's models against the model table, so a misspelt model is named as that first."""
+    endpoints = campaign.endpoints
+    units = sorted({endpoints[model].unit if model in endpoints else model for model in campaign.models})
     unknown = [unit for unit in campaign.scheduler.unit_caps if unit not in units]
     if unknown:
         raise ConfigError(

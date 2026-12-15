@@ -479,7 +479,6 @@ def check_study(study: StudyConfig) -> None:
         study.schema.rebuilt()
         _check_scheduler_kinds(study.campaign)
         _check_models(study.campaign, study.models)
-        check_unit_caps(study.campaign)
         _check_clusters(study.name, study.tasks, study.prereg)
         _check_plan(study)
     _check_shard_budgets(study)
