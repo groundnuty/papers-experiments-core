@@ -622,7 +622,8 @@ class CellRunner:
         began = time.monotonic()
         try:
             note = dict(self._stop())
-        except Exception as e:  # the step has its class; the log has the rest, as nothing else reports this thread
+        except Exception as e:  # the step has its class; the log says it too (with a sandbox error's own text or an OS
+            # error's errno, never a value it was given), since nothing else reports what this thread raised
             log.error("the sandbox's stop at a cell's deadline raised: %s", describe_error(e))
             note = {"ok": False, "error": f"the stop raised {type(e).__name__}"}
         with self.meta_lock:

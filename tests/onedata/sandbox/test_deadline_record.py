@@ -146,11 +146,25 @@ def test_o72_a_stop_that_ends_after_the_metadata_was_read_is_found_by_reading_it
         return stop()
 
     cells._stop = held_until_the_copy_was_made
-    recorded(sbx)
-    (copy,) = sbx.metadata()["cell_deadlines"]
-    assert "stopped" not in [s["step"] for s in copy["steps"]]
-    release.set()
-    assert stopped_step(ended_deadline(sbx))["ok"] is True
+    reads = []
+
+    def read_again():
+        """The wait's own read: the stop is let go only after the first one, so the wait must read again to see it."""
+        reads.append(1)
+        found = ended_deadline(sbx)
+        if len(reads) == 1:
+            assert "stopped" not in [s["step"] for s in found["steps"]]
+            release.set()
+        return found
+
+    try:
+        recorded(sbx)
+        (copy,) = sbx.metadata()["cell_deadlines"]
+        assert "stopped" not in [s["step"] for s in copy["steps"]]
+        assert stopped_step(read_again)["ok"] is True
+    finally:
+        release.set()  # never leave the timer's thread held into the tests that follow
+    assert len(reads) >= 2  # the step was found by reading again, not on the first read
     assert "stopped" not in [s["step"] for s in copy["steps"]]  # the copy is as it was made
     with pytest.raises(AssertionError, match=r"the sandbox.s stop did not finish within 0\.2 s"):
         stopped_step(copy, within_s=0.2)

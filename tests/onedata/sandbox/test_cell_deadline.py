@@ -259,6 +259,7 @@ def test_o34_a_stop_that_raises_is_logged_and_still_ends_the_deadline_with_its_s
             step = stopped_step(record)
         assert (step["ok"], step["error"]) == (False, "the stop raised ValueError")
         assert "the sandbox's stop at a cell's deadline raised: ValueError" in caplog.text
+        assert "the stop failed in a way it never does" not in caplog.text  # the class, never the text it was given
     finally:
         world.host.unkillable.clear()
         sandbox.stop()
