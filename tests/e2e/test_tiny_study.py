@@ -144,6 +144,40 @@ def test_the_scripts_end_as_a_finished_answer_a_malformed_call_a_turn_cap_and_an
     assert any(r.totals["malformed_calls"] == 1 and r.outcome["name"] == "finished" for r in records)
 
 
+def test_the_example_scorer_counts_only_the_lookups_that_reached_the_tool(resumed):
+    """A turn-capped run ends with a `skipped` placeholder for each call of the reply past the cap, and a malformed call
+    never runs: neither is a lookup, and neither fails the platform axis (#571)."""
+    scores = resumed.read("scores.json")
+    seen = set()
+    for entry in resumed.read("export.json")["analysed_attempts"]:
+        record = record_of(resumed, entry)
+        statuses = [c["status"] for c in record.tool_calls if c["name"] == "lookup"]
+        result = scores[entry["run_key"]]["tiny"]["result"]
+        if record.outcome["name"] == "turn_cap":
+            seen.add("turn_cap")
+            assert statuses == ["ok"] * 4 + ["skipped"]  # max_tool_rounds = 4, then the reply past the cap
+            assert (result["outcomes"]["lookups"], result["axes"]["platform"]) == (4.0, "served")
+        elif "malformed" in statuses:
+            seen.add("malformed")
+            assert statuses == ["malformed", "ok"]
+            assert (result["outcomes"]["lookups"], result["axes"]["platform"]) == (1.0, "served")
+    assert seen == {"turn_cap", "malformed"}
+
+
+def test_the_example_s_rule_for_a_call_that_reached_its_tool(resumed):
+    plugin = import_plugin_module(load_study(resumed.root))
+
+    def call(status, error_class=None):
+        return {"status": status, "error_class": error_class}
+
+    reached = [call("ok"), call("error", "ToolError"), call("error", "LookupFailed"), call("cut", "skipped")]
+    reached.append(call("failed", "skipped"))
+    never = [call("skipped", "skipped"), call("malformed", "MalformedArguments")]
+    never += [call("error", "UnknownTool"), call("error", "InvalidArguments")]
+    assert [plugin.reached_the_tool(c) for c in reached] == [True] * len(reached)
+    assert [plugin.reached_the_tool(c) for c in never] == [False] * len(never)
+
+
 def test_the_subset_condition_only_ran_on_its_tasks(resumed):
     ran = {task for _, condition, task, _ in resumed.planned() if condition == SUBSET}
     assert ran == {"lake", "river", "hill"}
