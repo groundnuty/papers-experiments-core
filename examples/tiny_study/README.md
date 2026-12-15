@@ -47,8 +47,8 @@ The script of each run is a pure function of its condition, task and model (`scr
 | Run | What happens | Outcome |
 |---|---|---|
 | most runs | look the fact up, give the answer with the terminal `submit` tool | `finished` |
-| `baseline` on `river` | one call with malformed arguments, then the model recovers | `finished`, one malformed call counted; the platform served one fact, since the malformed call never ran |
-| `baseline` on `hill` | looks things up for ever | `turn_cap` |
+| `baseline` on `river` | one call with malformed arguments, then the model recovers | `finished`, one malformed call counted; the platform served one fact, since the malformed call never ran, and the scorer counts one lookup |
+| `baseline` on `hill` | looks things up for ever | `turn_cap`; the scorer counts four lookups, since the fifth, asked for past the cap, never ran (the record logs it as a `skipped` call) |
 | `relay-down` on `lake` | the tool server fails after the first lookup: `knowledge` infrastructure | scored as treatment (no answer: accuracy 0, one round, one lookup, one fact served) and kept in `relay-vs-baseline`, never run again (a failure before the agent's first turn would be set aside and run again) |
 | `beta-stub` on a few runs | a wrong answer | `finished`, accuracy 0 |
 

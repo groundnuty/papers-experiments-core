@@ -50,9 +50,10 @@ code identity too.
    - Section 10 shows how to write a platform of your own.
 3. [`examples/sparql_platform/README.md`](examples/sparql_platform/README.md): a second, small platform, with its own
    example study.
-4. [`docs/interfaces.md`](docs/interfaces.md): the reference for every interface. It is long; search it for the name you
+4. [`docs/records.md`](docs/records.md): every field of a run record, for writing a scorer.
+5. [`docs/interfaces.md`](docs/interfaces.md): the reference for every interface. It is long; search it for the name you
    need.
-5. [`docs/architecture.md`](docs/architecture.md): the design decisions behind the layers.
+6. [`docs/architecture.md`](docs/architecture.md): the design decisions behind the layers.
 
 For maintainers: [`docs/regressions.md`](docs/regressions.md) lists the failure modes the core must keep handled, with
 the test that holds each. [`CHANGELOG.md`](CHANGELOG.md) lists every change. [`deploy/`](deploy/) brings up Onedata
