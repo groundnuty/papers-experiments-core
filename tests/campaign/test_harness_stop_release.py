@@ -4,6 +4,7 @@ import json
 import logging
 import os
 import re
+from pathlib import Path
 
 import pytest
 from campaign_support import LATER, planned_store, run_one
@@ -92,6 +93,19 @@ def test_a_release_file_outside_the_stores_directory_is_named_without_its_path(t
         "the harness stop's release file)"
     )
     assert str(tmp_path) not in said
+    assert "lines.txt" not in said
+
+
+def test_a_release_file_in_a_subdirectory_of_the_stores_directory_is_named_without_its_path(tmp_path):
+    """#587: only a file directly in the store's directory is named, by its name alone; one in a subdirectory of it
+    would carry that directory's names, so it is named only generally."""
+    store, _, _ = setup(tmp_path / "out")
+    nested = Path(store.path).parent / "private" / "host-a" / "lines.txt"
+    stops = HarnessStops(store, HarnessStopConfig(release_file=nested))
+    serial = stop_m1(store, stops)
+    said = stops.hold_reasons()[0]["m1"]
+    assert said.endswith(f"write the line 'm1 {serial}' in the harness stop's release file)")
+    assert "host-a" not in said
     assert "lines.txt" not in said
 
 

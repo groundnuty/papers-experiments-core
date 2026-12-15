@@ -182,17 +182,19 @@ class HarnessStops:
         return frozenset(state["models"]), state["all"] is not None or bool(state.get("unreadable"))
 
     def _where(self) -> str | None:
-        """How a hold names the release file; None without one. A file in the store's own directory (`out/` of a study)
-        is named by its name there; a file elsewhere only generally, since the store, which may be published, must not
-        carry a path of this host."""
+        """How a hold names the release file; None without one. A file directly in the store's own directory (`out/` of
+        a study) is named by its name alone; a file anywhere else, a subdirectory of it included, only generally, since
+        the store, which may be published, must not carry a path of this host."""
         path = self.cfg.release_file
         if path is None:
             return None
         try:
-            name = path.resolve().relative_to(Path(self.store.path).resolve().parent)
-        except ValueError:
+            here, file = Path(self.store.path).resolve().parent, path.resolve()
+        except (OSError, RuntimeError):  # a path that cannot be resolved is named only generally
             return WHERE
-        return f"{WHERE}, {name} in the campaign's output directory"
+        if file.parent != here:
+            return WHERE
+        return f"{WHERE}, {file.name} in the campaign's output directory"
 
     def hold_reasons(self) -> tuple[dict[str, str], str | None]:
         """Return the sentence of each model's stop, and of the all-stop (None when it is not in force), each naming
