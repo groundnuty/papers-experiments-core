@@ -71,7 +71,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from expcore.campaign.config import CampaignConfig, load_campaign
+from expcore.campaign.config import CampaignConfig, check_unit_caps, load_campaign
 from expcore.campaign.factors import DATA_PATH_FACTOR, FactorSchema, PlanError, load_factor_schema
 from expcore.campaign.manifest import Manifest, build_manifest
 from expcore.campaign.markers import MARKER_NAME
@@ -93,6 +93,9 @@ STUDY_FILE = "study.toml"
 MODELS_FILE = "models.toml"
 CAMPAIGN_FILE = "campaign.toml"
 PREREG_FILE = "preregistration.toml"
+# The tables study.toml may hold: this module reads [study] and [tasks], the factor schema (`load_factor_schema`) reads
+# [factors], [identity] and [conditions].
+STUDY_TABLES = ("study", "tasks", "factors", "identity", "conditions")
 OUT_DIR = "out"  # everything a study produces goes below it (`study.pipeline`)
 CONFIG_FILES = (STUDY_FILE, MODELS_FILE, CAMPAIGN_FILE, PREREG_FILE)
 PLATFORMS_KEY, KINDS_KEY, SIDE_FILES_KEY = "platforms", "kinds", "side_files"
@@ -403,6 +406,7 @@ def load_study(path: str | os.PathLike[str]) -> StudyConfig:
     root = Path(path).resolve()
     study_file = root / STUDY_FILE
     top = Section(load_toml(study_file), study_file, "top level")
+    top.reject_unknown(STUDY_TABLES)  # a misspelt table would otherwise do nothing (#580)
     name, plugin_file, scope, requires = _study_table(top, root)
     side_files = _side_files(top)
     import_platforms(study_file, _platforms(top))  # before anything names a kind: the conditions, the campaign's kinds
@@ -414,6 +418,7 @@ def load_study(path: str | os.PathLike[str]) -> StudyConfig:
         campaign = load_campaign(root / CAMPAIGN_FILE)
         _check_scheduler_kinds(campaign)
         _check_models(campaign, models)
+        check_unit_caps(campaign)
         loaded = prereg.load(root / PREREG_FILE, schema)
         _check_clusters(name, tasks, loaded)
     hashes = {file: hashlib.sha256(_hashed_bytes(root, file)).hexdigest() for file in CONFIG_FILES}

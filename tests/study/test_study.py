@@ -69,6 +69,31 @@ def test_a_model_of_the_plan_that_the_model_table_lacks_is_refused_naming_it(stu
     refused(study_dir, "campaign.toml", "'models'", "gamma-stub", "models.toml")
 
 
+def test_a_misspelt_table_of_study_toml_is_refused_naming_it_and_the_known_tables(study_dir):
+    """#580: a table the loader does not read would silently do nothing; study.toml's top level is held to the
+    tables the core reads, as each of its tables is to its keys."""
+    edit(study_dir, "study.toml", "[tasks.lake]", '[tasks_extra]\nnote = "x"\n\n[tasks.lake]')
+    refused(study_dir, "study.toml", "'tasks_extra'", "not a known key", "conditions, factors, identity, study, tasks")
+
+
+def test_a_cap_on_a_unit_no_model_counts_in_is_refused_naming_the_units(study_dir):
+    """#580: a cap keyed by a name that is no model's unit caps nothing; it is refused, with the plan's units."""
+    edit(study_dir, "campaign.toml", "beta-stub = 1\n", "beta-stbu = 1\n")
+    refused(study_dir, "campaign.toml", "[scheduler.unit_caps]", "'beta-stbu'", "no unit", "alpha-stub, beta-stub")
+
+
+def test_a_cap_on_the_unit_an_endpoint_names_loads_and_a_cap_on_that_model_s_own_key_is_refused(study_dir):
+    """#580: a model whose `[endpoints.<model>] unit` names another unit counts in that unit, so a cap on the unit
+    loads, and a cap still keyed by the model's own name, which would cap nothing, is refused."""
+    path = study_dir / "campaign.toml"
+    path.write_text(path.read_text(encoding="utf-8") + '\n[endpoints.alpha-stub]\nunit = "pool-a"\n', encoding="utf-8")
+    refused(study_dir, "campaign.toml", "[scheduler.unit_caps]", "'alpha-stub'", "no unit", "beta-stub, pool-a")
+    edit(study_dir, "campaign.toml", "alpha-stub = 1\n", "pool-a = 1\n")
+    study = load_study(study_dir)
+    assert dict(study.campaign.scheduler.unit_caps) == {"pool-a": 1, "beta-stub": 1}
+    assert study.campaign.endpoints["alpha-stub"].unit == "pool-a"
+
+
 def test_p06_a_model_of_the_plan_the_table_lacks_is_refused_listing_the_table_with_the_closest_name(study_dir):
     """P06: the plan names a model by its key in the one table; a misspelt key is refused with the keys it could be."""
     edit(study_dir, "campaign.toml", '"beta-stub"]', '"beta-stbu"]')
