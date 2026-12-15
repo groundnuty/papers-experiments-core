@@ -34,6 +34,7 @@ from expcore.models.served import MIXED_FINGERPRINTS, DeclaredSet
 LIVE = ("issued", "sent")
 COMPLETION_STATES = ("done", "infra_fail", "harness_error", "interrupted", "outage_discarded")
 RECOVER = "operator_recover"  # the event kind of an operator putting a lost run back to pending (`recoverrun`)
+RECOLLECT = "recollect"  # the rule of an `operator_recover` that sets aside a done run whose result was lost
 HELD = ("issued", "sent", "expired", "reported", "lost")  # states charged their grant until a spend settles them
 SETTLE_SOURCES = ("root", "pulled")  # where a settled spend was read: the surviving root, or evidence pulled back
 PROOFS = ("terminal", "cancelled")  # what a caller may give as a job's proven end; "walltime" is the ledger's own
