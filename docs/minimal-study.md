@@ -28,7 +28,7 @@ The table lists the two functions the plugin file defines, the fifteen fields of
 |---|---|---|---|
 | `build(context) -> StudyPlugin` (function) | Required. Gate: `call_builder` raises `ConfigError` for a missing or non-callable `build` ("must define a function build(context)") and for a return value that is not a `StudyPlugin` instance. | none | Returns the plugin. `run` calls it on every start, resume and shard. `analyze`, `report` and `package-check` call it too, unless the module defines `build_analysis`, so `build` must also work where the platform is not available (`analysis_plugin.load_analysis_plugin`). |
 | `build_analysis(context) -> StudyPlugin` (function) | Optional. | The analysis uses `build`. | A plugin for the analysis only: just its `scorers` are read and checked (`check_scorers`), so `executor=None, prompts={}, tools={}` is accepted. The scorers' names and versions must give the digest the campaign ran with (`StudyPlugin.scorer_digest`), else `analyze` refuses unless `--rescore` is passed. |
-| `executor` (`StudyPlugin.executor`) | Required. Gate: the dataclass `TypeError`, raised inside `build`. | none | A `RunExecutor`: an async callable `(RunRequest) -> RunRecord` that runs one attempt (section 1.1). |
+| `executor` (`StudyPlugin.executor`) | Required. Gate: the dataclass `TypeError`, raised inside `build`; a value that is not callable (`None`, for one) is refused by `_check`, `ConfigError`. | none | A `RunExecutor`: an async callable `(RunRequest) -> RunRecord` that runs one attempt (section 1.1). |
 | `scorers` (`StudyPlugin.scorers`) | Required: at least one, names distinct. Gate: `check_scorers`, `ConfigError`, for an empty list and for a repeated name. The same check runs for `build_analysis`. | none | Pure functions of a record: an object with a `score(record)` method and a `name` attribute, or a plain function. A plain function may omit the name (it falls back to `__name__`); an object may not. `version` is optional for both and falls back to the SHA-256 of the file that defines the scorer (`rescore.scorer_name`, `rescore.scorer_version`). A scorer with a `side_files` parameter also receives the record's verified side files. The result must hold an `outcomes` mapping of names to a number or `None`, else `analyze` refuses (`pipeline._outcomes_of`); `{"outcomes": {...}}` alone is enough. |
 | `prompts` (`StudyPlugin.prompts`) | Required, one entry per condition of `study.toml`. Gates: the dataclass `TypeError`; `_check` names the first condition with no entry; a value that is not a 64-character lower-case hex digest is refused when the campaign fingerprint is built, at `run`. | none | Per condition, the SHA-256 of its prompt template. Goes into the campaign fingerprint so a resume cannot change the prompt unnoticed. The core never checks that the hash matches a prompt. |
 | `tools` (`StudyPlugin.tools`) | Required, one entry per condition. The same gates as `prompts`. | none | Per condition, the SHA-256 of its tool manifest (`tools_sha256(specs)`). Goes into the fingerprint. |
@@ -55,7 +55,7 @@ Every Python file of the study directory that runs at import or inside `build` m
 The executor is the study's own code, not a member, but the example hides its minimum among optional parts. For a study with no tools, an executor must:
 
 1. Call `await record_run(request, providers, system, user, study.campaign.agent, code=dict(context.code))`. `providers` may be an empty list; a reply with text only ends the run.
-2. Call `record.write(request.run_dir)`. Without it, `run` reports the attempts as done and exits 0, `check` reports "0 of 0 records passed", and `analyze` refuses because the final attempts have no record.
+2. Call `record.write(request.run_dir)`. Without it, `run` reports the attempts as done and exits 0, and `check` refuses the batch because it holds no record.
 3. Return the record.
 
 The core builds the backend; an executor never builds one. `request.backend.use(script)` is needed only to script something other than the stub's default reply, a single text turn, `"done"`, which ends the run. The example calls it because it plays a different script for each run.
@@ -314,9 +314,6 @@ uv run python -m expcore report STUDY
 
 The loader accepts each of these, and the study fails later or silently. They are tracked in issue #580.
 
-- An executor that writes no record: `run` exits 0, `check` reports "0 of 0 records passed", and `analyze` refuses because the final attempts have no record.
-- `executor=None`: the plugin loads, every attempt fails as a harness error, and `run` exits 3 with dispatch stopped.
-- A scorer object without a `name` attribute: `run` fails with a raw `RecordError` traceback (from `check_scorers`), not a `ConfigError`.
 - An unknown key under `[identity]` in `study.toml`: ignored, with no message.
 - A vendor key in a model's `sampling`, `extra_body` or `extra_headers` that passes the backend's rules is sent as it is, by design: a misspelt one reaches the endpoint, which may ignore it.
 - A `health_kind` (or `identity_kind`) equal to the treatment kind of a condition: `Scheduler.__init__` raises a raw `ValueError` traceback, not a `ConfigError`.
