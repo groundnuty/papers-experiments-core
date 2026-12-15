@@ -728,8 +728,19 @@ def _check_batch_of(
         directory, code=code, hashed_only=list(HASHED_ONLY), environment=env, side_files=study.side_files
     )
     check[SNAPSHOT_KEY] = {"file": SNAPSHOT_FILE, "attempts_running": running, "partial": partial}
+    _refuse_empty(directory, check)
     write_check(directory, check)
     return check
+
+
+def _refuse_empty(directory: Path, check: Mapping[str, Any]) -> None:
+    """Refuse a check that counted no record, before it is written: passing "0 of 0" would vouch for a study that
+    recorded nothing, on a batch of a campaign or a merged one alike (#580)."""
+    if not check["n_records"]:
+        raise Refused(
+            f"{directory}: the batch holds no record, so there is nothing to check; the study's executor must write "
+            "each attempt's record into request.run_dir, as the example's does"
+        )
 
 
 def _hold_for_check(store: Path, partial: bool) -> tuple[ReaderLock, bool]:
@@ -838,6 +849,7 @@ def _check_merged(study: StudyIdentity, directory: Path, code: Mapping[str, Any]
         directory, code=code, hashed_only=[MARKER_PATTERN], environment=env, side_files=study.side_files
     )
     check[MERGE_KEY] = {"file": MERGE_FILE, "sha256": hashlib.sha256(raw).hexdigest(), "partial": partial}
+    _refuse_empty(directory, check)
     write_check(directory, check)
     return check
 
@@ -883,6 +895,7 @@ def _check_merged_by_run(
     except MergeRefused as error:
         raise Refused(str(error)) from None
     check[MERGE_KEY] = {"file": MERGE_FILE, "sha256": hashlib.sha256(raw).hexdigest(), "partial": partial}
+    _refuse_empty(directory, check)
     write_check(directory, check)
     return check
 

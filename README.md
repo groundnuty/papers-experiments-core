@@ -43,17 +43,19 @@ code identity too.
 1. [`examples/tiny_study/README.md`](examples/tiny_study/README.md): what each file of the example holds, what each
    command does, and what to do after a change. This is the place to start a study of your own: copy the example,
    change the names and the behaviour, keep the shape.
-2. [`docs/study-guide.md`](docs/study-guide.md): how to build a study.
+2. [`docs/minimal-study.md`](docs/minimal-study.md): which plugin members and configuration keys a study needs,
+   which it may leave out with their defaults, and a study of five files.
+3. [`docs/study-guide.md`](docs/study-guide.md): how to build a study.
    - Sections 1, 3, 4 and 5 (start, design, run, score and analyse) are the path for any study.
    - Section 2 lists every configuration file. Much of it, and the parts of sections 4 and 5 about data paths, sandboxes,
      HPC batch nodes, fault injection and outages, applies only to studies on the Onedata platform.
    - Section 10 shows how to write a platform of your own.
-3. [`examples/sparql_platform/README.md`](examples/sparql_platform/README.md): a second, small platform, with its own
+4. [`examples/sparql_platform/README.md`](examples/sparql_platform/README.md): a second, small platform, with its own
    example study.
-4. [`docs/records.md`](docs/records.md): every field of a run record, for writing a scorer.
-5. [`docs/interfaces.md`](docs/interfaces.md): the reference for every interface. It is long; search it for the name you
+5. [`docs/records.md`](docs/records.md): every field of a run record, for writing a scorer.
+6. [`docs/interfaces.md`](docs/interfaces.md): the reference for every interface. It is long; search it for the name you
    need.
-6. [`docs/architecture.md`](docs/architecture.md): the design decisions behind the layers.
+7. [`docs/architecture.md`](docs/architecture.md): the design decisions behind the layers.
 
 For maintainers: [`docs/regressions.md`](docs/regressions.md) lists the failure modes the core must keep handled, with
 the test that holds each. [`CHANGELOG.md`](CHANGELOG.md) lists every change. [`deploy/`](deploy/) brings up Onedata

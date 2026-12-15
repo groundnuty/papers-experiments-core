@@ -228,6 +228,38 @@ def test_c37_a_task_without_the_attribute_a_contrast_clusters_by_is_refused(tmp_
     assert not (loaded.root / "out").exists()
 
 
+def test_check_refuses_the_batch_of_a_run_whose_executor_wrote_no_record(tmp_path, clean_environment):
+    """#580: a run whose executor returns its records without writing them ends at exit 0, and `check` passed its
+    batch as 0 of 0 records, so nothing said the study recorded nothing until `analyze`; `check` now refuses it, after
+    the store is read and the batch checked, saying why."""
+    root = make_copy(tmp_path, "no-records")
+    plugin = root / "plugin.py"
+    source = plugin.read_text(encoding="utf-8")
+    write = "        record.write(request.run_dir)"
+    assert source.count(write) == 1
+    plugin.write_text(source.replace(write, "        pass  # the record is never written"), encoding="utf-8")
+    write_stamp(root, HEAD, load_study(root).scope)
+    run, _ = cli(clean_environment, "run", str(root))
+    assert run == 0
+    code, errors = cli(clean_environment, "check", str(root / "out" / "runs"))
+    assert code == 1
+    assert "the batch holds no record, so there is nothing to check" in errors
+    assert "write each attempt's record into request.run_dir" in errors
+    assert not (root / "out" / "runs" / "replay-check.json").exists()
+
+
+def test_every_kind_of_batch_is_refused_when_its_check_counted_no_record(tmp_path):
+    """#580: the refusal is one step that a campaign's batch and a merged batch both pass before the check is written,
+    so neither writes a check of no record."""
+    from expcore.study import pipeline
+
+    with pytest.raises(pipeline.Refused, match="the batch holds no record"):
+        pipeline._refuse_empty(tmp_path, {"n_records": 0})
+    pipeline._refuse_empty(tmp_path, {"n_records": 1})  # one record is a batch to check
+    source = Path(pipeline.__file__).read_text(encoding="utf-8")
+    assert source.count("write_check(directory, check)") == source.count("_refuse_empty(directory, check)") == 3
+
+
 def test_a_one_arm_estimate_clustering_by_an_attribute_a_task_lacks_is_refused_before_anything_runs(tmp_path):
     """#580: a one-arm estimate clusters by a task attribute as a contrast does. A task without it was found only by
     `analyze`, after the whole campaign ran, as a bare ValueError; the loader now refuses it, so the entry does too."""
