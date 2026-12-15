@@ -70,6 +70,12 @@ def sbx(world, monkeypatch):
     sandbox.stop()  # the deadline ordered the stop already: a forced second one finds nothing
 
 
+def ended_deadline(sbx):
+    """The deadline that ended the run as the sandbox's metadata says it now: a read of the metadata each time it is
+    called, which is a copy of what the stop's thread is still writing."""
+    return lambda: sbx.metadata()["cell_deadlines"][0]
+
+
 def recorded(sbx):
     """The loop's record of an agent whose first cell hits its deadline and leaves a process no kill ends, and whose
     second call is refused. The fake clock never moves, so the loop's own time never runs out under the real timer."""
@@ -119,12 +125,54 @@ def test_o72_the_sandbox_says_which_cell_s_deadline_ended_the_run(sbx):
     recorded(sbx)
     (ended,) = sbx.metadata()["cell_deadlines"]
     assert (ended["cell"], ended["outcome"]) == (1, deadline.SURVIVED)
-    assert stopped_step(ended)["ok"] is True
+    assert stopped_step(ended_deadline(sbx))["ok"] is True  # read again: the copy above may predate the stop's end
     with pytest.raises(InfraError) as refused:
         sbx.exec("print('again')", 30)
     assert refused.value.kind == "cell_unkillable"
     assert "cell 1's deadline" in refused.value.detail
     assert "sweep" not in refused.value.detail
+
+
+def test_o72_a_stop_that_ends_after_the_metadata_was_read_is_found_by_reading_it_again(sbx):
+    """O72: `metadata()` is a copy, made when it is read. The stop the deadline ordered runs in the timer's thread and
+    may end after that read (on a loaded runner it did, and the test waited 60 s on a copy that could never change), so
+    the stopped step is waited for by reading the metadata again. Here the stop is held until the copy has been made:
+    it has no stopped step, and the copy never gets one, but the next read has it."""
+    cells, release = sbx._cells, threading.Event()
+    stop = cells._stop
+
+    def held_until_the_copy_was_made():
+        assert release.wait(30), "the copy was not made"
+        return stop()
+
+    cells._stop = held_until_the_copy_was_made
+    recorded(sbx)
+    (copy,) = sbx.metadata()["cell_deadlines"]
+    assert "stopped" not in [s["step"] for s in copy["steps"]]
+    release.set()
+    assert stopped_step(ended_deadline(sbx))["ok"] is True
+    assert "stopped" not in [s["step"] for s in copy["steps"]]  # the copy is as it was made
+    with pytest.raises(AssertionError, match=r"the sandbox.s stop did not finish within 0\.2 s"):
+        stopped_step(copy, within_s=0.2)
+
+
+def test_o72_a_stop_that_does_not_finish_fails_with_its_steps_and_where_every_thread_is():
+    """O72: a wait for the stop that runs out says what the deadline had done and what each thread is doing, so the
+    next failure names what the stop waits on instead of only that it did not finish."""
+    held = threading.Event()
+    blocked = threading.Thread(target=held.wait, args=(30,), name="a-thread-in-the-stop", daemon=True)
+    blocked.start()
+    try:
+        with pytest.raises(AssertionError) as failed:
+            stopped_step({"steps": [{"step": "kill"}, {"step": "survived"}, {"step": "stop"}]}, within_s=0.05)
+    finally:
+        held.set()
+        blocked.join(10)
+    message = str(failed.value)
+    assert "the sandbox's stop did not finish within 0.05 s" in message
+    assert "['kill', 'survived', 'stop']" in message
+    assert "--- thread a-thread-in-the-stop" in message
+    assert "--- thread MainThread" in message
 
 
 def test_o72_the_fixture_holds_what_the_real_loop_writes_for_the_case(sbx):
