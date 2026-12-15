@@ -198,10 +198,18 @@ def test_r13_after_a_new_scorer_version_the_report_changes_in_that_outcomes_cont
     assert [c for i, c in enumerate(after) if i not in (3, 4)] == [c for i, c in enumerate(before) if i not in (3, 4)]
 
 
-def test_a_run_after_a_new_scorer_is_refused_naming_the_store_and_what_to_do_instead(bumped, clean_environment):
-    """#570: the refusal of a start that differs from the store names the store, says how to start a new one without
-    losing this one's records (move the output directory aside), and that a changed scorer needs no run at all."""
-    copy = bumped["campaign"]
+def test_a_start_that_differs_from_its_store_is_refused_naming_the_store_and_how_to_start_a_new_one(
+    pipeline, tmp_path, clean_environment
+):
+    """#570: the refusal of a start whose fingerprint differs from the store's (here a cap changed) names the store,
+    says how to start a new one without losing this one's records (move the output directory aside), and that a
+    changed scorer or analysis needs no run at all."""
+    copy = copy_campaign(pipeline, tmp_path, "study")
+    campaign_toml = copy.root / "campaign.toml"
+    text = campaign_toml.read_text(encoding="utf-8")
+    assert text.count("max_tool_rounds = 4\n") == 1
+    campaign_toml.write_text(text.replace("max_tool_rounds = 4\n", "max_tool_rounds = 5\n"), encoding="utf-8")
+    write_stamp(copy.root, HEAD, load_study(copy.root).scope)
     with offline():
         code, errors = cli(clean_environment, "run", str(copy.root))
     out = copy.root / "out"
