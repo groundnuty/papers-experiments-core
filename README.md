@@ -17,13 +17,13 @@ The core imports neither a platform nor a study, and a test holds that boundary.
 
 ## Quick start
 
-You need Python 3.12 or later, [uv](https://docs.astral.sh/uv/) and git. The example study runs in seconds, with no
+You need Python 3.12 or 3.13 (the versions CI tests), [uv](https://docs.astral.sh/uv/) and git. The example study runs in seconds, with no
 network and no API key: its models are stubs that play a script.
 
 ```sh
 mkdir my-work && cd my-work && git init
-uv init --bare
-uv add --python 3.13 <path to a git checkout of this repository>
+uv init --bare --python 3.13          # or 3.12
+uv add <path to a git checkout of this repository>
 uv run python -m expcore example my-study
 git add . && git commit -m "a new study"
 uv run python -m expcore run my-study
