@@ -196,3 +196,24 @@ def test_r13_after_a_new_scorer_version_the_report_changes_in_that_outcomes_cont
     assert float(after[3]) == 2 * float(before[3])  # the estimate; the interval follows
     assert interval(after[4]) == [2 * end for end in interval(before[4])]
     assert [c for i, c in enumerate(after) if i not in (3, 4)] == [c for i, c in enumerate(before) if i not in (3, 4)]
+
+
+def test_a_start_that_differs_from_its_store_is_refused_naming_the_store_and_how_to_start_a_new_one(
+    pipeline, tmp_path, clean_environment
+):
+    """#570: the refusal of a start whose fingerprint differs from the store's (here a cap changed) names the store,
+    says how to start a new one without losing this one's records (move the output directory aside), and that a
+    changed scorer or analysis needs no run at all."""
+    copy = copy_campaign(pipeline, tmp_path, "study")
+    campaign_toml = copy.root / "campaign.toml"
+    text = campaign_toml.read_text(encoding="utf-8")
+    assert text.count("max_tool_rounds = 4\n") == 1
+    campaign_toml.write_text(text.replace("max_tool_rounds = 4\n", "max_tool_rounds = 5\n"), encoding="utf-8")
+    write_stamp(copy.root, HEAD, load_study(copy.root).scope)
+    code, errors = cli(clean_environment, "run", str(copy.root))  # the example's models and platform are stubs
+    out = copy.root / "out"
+    assert code == 1
+    assert "a campaign never resumes into a different experiment" in errors
+    assert f"the store is {out / 'state.sqlite'}" in errors
+    assert f"mv {out} {out}.1" in errors
+    assert "A change to a scorer or to the analysis needs no run: run check, analyze and report again" in errors

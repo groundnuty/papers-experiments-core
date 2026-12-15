@@ -17,7 +17,10 @@ from expcore.errors import InfraError, ModelRequestTimedOut
 from expcore.models.adapters import REQUEST_BOUND, AnthropicAdapter, OpenAICompatAdapter, ToolResult
 
 BOUND_S = 0.05
-SDK_BOUND_S = 0.5  # the real SDK's first request spends tens of milliseconds before it reaches the transport
+# The real SDK's first request spends tens of milliseconds before it reaches the transport, and over 0.5 s on a loaded
+# CI runner, where a bound of 0.5 s expired before the transport took the request (none taken, not one). The bound
+# must outlast that setup, or the test sees an expiry with no request sent.
+SDK_BOUND_S = 3.0
 TOOLS = [{"name": "run", "description": "run code", "input_schema": {"type": "object", "properties": {}}}]
 
 

@@ -151,6 +151,20 @@ def script_for(condition: str, task: str, model: str, tools: str) -> list[Any]:
 
 # --- the scorer ---------------------------------------------------------------------------------------------------
 
+# The errors the loop answers itself, before any tool is called: no tool of that name, or arguments that fail the
+# tool's input schema.
+NEVER_DISPATCHED_ERRORS = frozenset({"UnknownTool", "InvalidArguments"})
+
+
+def reached_the_tool(call: dict[str, Any]) -> bool:
+    """Whether the call reached its tool. A call with status `skipped` (a placeholder for a call the loop did not
+    run, such as the calls of the reply past the turn cap) or `malformed`, or an error of class `UnknownTool` or
+    `InvalidArguments`, never did. The record holds no single field that says so: `started_s` is null for the first
+    two only."""
+    if call["status"] in ("skipped", "malformed"):
+        return False
+    return not (call["status"] == "error" and call["error_class"] in NEVER_DISPATCHED_ERRORS)
+
 
 class TinyScorer:
     """A pure function of a record: two axes, a verdict and named numeric outcomes (a missing one is None).
@@ -164,6 +178,10 @@ class TinyScorer:
 
     `served` is read from the instrument's snapshot, not from the tool calls: the platform's own count of the facts it
     handed out. A snapshot that failed (`"ok": false`) or is missing gives None, never 0.
+
+    `lookups` and the platform axis count only the lookups that reached the tool (`reached_the_tool`): a turn-capped
+    run's last reply, or a malformed call, asked for one that never ran, so it is neither a lookup nor a failure. A run
+    with no lookup that reached the tool reads `failed`, as a run with no lookup at all does: nothing was served.
     """
 
     name = "tiny"
@@ -172,7 +190,7 @@ class TinyScorer:
     def score(self, record: RunRecord) -> dict[str, Any]:
         calls = record.tool_calls
         outcome = record.outcome
-        looked = [c for c in calls if c["name"] == "lookup"]
+        looked = [c for c in calls if c["name"] == "lookup" and reached_the_tool(c)]
         if outcome["name"] == "infrastructure" and not outcome["treatment"]:
             # A failure that is not the condition's treatment is set aside and run again, and the core never scores
             # it; were it scored, nothing the agent did could be judged, so every outcome is unmeasured.
