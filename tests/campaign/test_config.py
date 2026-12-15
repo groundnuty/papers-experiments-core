@@ -24,7 +24,7 @@ workers = 2
 retry_delay_s = 0
 
 [scheduler.unit_caps]
-m-a = 1
+pool = 1
 
 [budget]
 max_usd = 5
@@ -57,7 +57,7 @@ def test_a_valid_file_gives_the_plan_the_caps_the_limits_and_the_budget(tmp_path
     assert campaign.agent.limits.max_tool_rounds == 4
     assert campaign.agent.limits.time_cap_s == 30.0
     assert (campaign.scheduler.max_attempts, campaign.scheduler.workers) == (2, 2)
-    assert dict(campaign.scheduler.unit_caps) == {"m-a": 1}
+    assert dict(campaign.scheduler.unit_caps) == {"pool": 1}
     assert (campaign.scheduler.budget.max_usd, dict(campaign.scheduler.budget.per_model_usd)) == (5.0, {"m-a": 2.5})
     assert {m: (e.unit, e.base_url) for m, e in campaign.endpoints.items()} == {
         "m-a": ("pool", None),
@@ -159,7 +159,7 @@ def test_a_misspelt_key_is_refused_naming_it(tmp_path):
         ("time_cap_s = 30\n", "", ("[agent]", "time_cap_s", "is required")),
         ("time_cap_s = 30", "time_cap_s = true", ("time_cap_s", "must be a float")),
         ("workers = 2", "workers = 0", ("[scheduler]", "at least 1")),
-        ("m-a = 1", "m-a = 0", ("unit cap",)),
+        ("pool = 1", "pool = 0", ("unit cap",)),
         ("max_usd = 5", "max_usd = 0", ("[budget]", "max_usd")),
         ("[endpoints.m-a]", "[endpoints.m-z]", ("[endpoints]", "m-z", "not one of the plan's models")),
     ],
@@ -169,7 +169,7 @@ def test_a_value_that_cannot_work_is_refused_naming_the_table_and_the_key(tmp_pa
 
 
 SHARDED = (
-    VALID.replace("[scheduler.unit_caps]\nm-a = 1", "[scheduler.unit_caps]\npool = 3\nm-b = 2")
+    VALID.replace("[scheduler.unit_caps]\npool = 1", "[scheduler.unit_caps]\npool = 3\nm-b = 2")
     + "\n[shards]\nper_model = { m-b = 2, m-a = 3 }\n"
 )
 
@@ -214,7 +214,7 @@ def test_c32_the_models_of_one_unit_are_held_to_its_cap_together(tmp_path):
 ONE_PRICED = (
     VALID.replace('models = ["m-a", "m-b"]', 'models = ["m-a", "m-b", "m-c"]')
     .replace('[endpoints.m-a]\nunit = "pool"', '[endpoints.m-a]\nunit = "paid"')
-    .replace("[scheduler.unit_caps]\nm-a = 1", "[scheduler.unit_caps]\nm-a = 1\nshared = 1")
+    .replace("[scheduler.unit_caps]\npool = 1", "[scheduler.unit_caps]\npaid = 1\nshared = 1")
     + '\n[endpoints.m-b]\nunit = "shared"\n\n[endpoints.m-c]\nunit = "shared"\n'
     + "\n[shards]\nper_model = { m-a = 1, m-b = 1, m-c = 1 }\n"
 )
@@ -250,6 +250,7 @@ def test_c32_a_unit_without_a_cap_takes_any_count_but_a_layout_needs_two_shards(
     """C32: an uncapped unit has nothing to exceed; one shard in all is not a sharded campaign."""
     assert load(tmp_path, SHARDED.replace("pool = 3\n", "").replace("m-a = 3 }", "m-a = 40 }")).shards.count == 42
     one = SHARDED.replace('models = ["m-a", "m-b"]', 'models = ["m-a"]').replace("m-b = 2, m-a = 3", "m-a = 1")
+    one = one.replace("m-b = 2\n", "")  # no cap on the unit of a model the plan no longer has
     refused(tmp_path, one.replace("per_model_usd = { m-a = 2.5 }", ""), "'per_model'", "sums to 1", "at least 2")
 
 

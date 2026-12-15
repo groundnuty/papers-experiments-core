@@ -69,6 +69,19 @@ def test_a_model_of_the_plan_that_the_model_table_lacks_is_refused_naming_it(stu
     refused(study_dir, "campaign.toml", "'models'", "gamma-stub", "models.toml")
 
 
+def test_a_misspelt_table_of_study_toml_is_refused_naming_it_and_the_known_tables(study_dir):
+    """#580: a table the loader does not read would silently do nothing; study.toml's top level is held to the
+    tables the core reads, as each of its tables is to its keys."""
+    edit(study_dir, "study.toml", "[tasks.lake]", '[tasks_extra]\nnote = "x"\n\n[tasks.lake]')
+    refused(study_dir, "study.toml", "'tasks_extra'", "not a known key", "conditions, factors, identity, study, tasks")
+
+
+def test_a_cap_on_a_unit_no_model_counts_in_is_refused_naming_the_units(study_dir):
+    """#580: a cap keyed by a name that is no model's unit caps nothing; it is refused, with the plan's units."""
+    edit(study_dir, "campaign.toml", "beta-stub = 1\n", "beta-stbu = 1\n")
+    refused(study_dir, "campaign.toml", "[scheduler.unit_caps]", "'beta-stbu'", "no unit", "alpha-stub, beta-stub")
+
+
 def test_p06_a_model_of_the_plan_the_table_lacks_is_refused_listing_the_table_with_the_closest_name(study_dir):
     """P06: the plan names a model by its key in the one table; a misspelt key is refused with the keys it could be."""
     edit(study_dir, "campaign.toml", '"beta-stub"]', '"beta-stbu"]')

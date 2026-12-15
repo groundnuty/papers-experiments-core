@@ -297,6 +297,19 @@ def _refuse_past_caps(
         raise table.fail(held[0][0], message)
 
 
+def check_unit_caps(campaign: CampaignConfig) -> None:
+    """Refuse a cap on a unit no model of the plan counts in: a misspelt unit would cap nothing (#580). A model's unit
+    is its `[endpoints.<model>] unit`, or its own key. The study's loader calls it after it has checked the plan's
+    models against the model table, so a misspelt model is named as that first."""
+    units = sorted({endpoint.unit for endpoint in campaign.endpoints.values()})
+    unknown = [unit for unit in campaign.scheduler.unit_caps if unit not in units]
+    if unknown:
+        raise ConfigError(
+            f"{campaign.source}: [scheduler.unit_caps]: key {unknown[0]!r} is no unit of the plan's models, so its "
+            f"cap would hold nothing; the units: {', '.join(units)}"
+        )
+
+
 def load_campaign(path: str | os.PathLike[str]) -> CampaignConfig:
     """Read and validate campaign.toml; raise ConfigError naming the file and the key of the first problem."""
     root = Section(load_toml(path), path, "top level")
