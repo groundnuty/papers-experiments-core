@@ -123,6 +123,23 @@ def test_a_study_file_without_conditions_or_identity_is_refused(tmp_path):
         load_text(tmp_path, "[conditions.a]\n")
 
 
+def test_an_unknown_key_under_identity_is_refused_naming_the_file_the_key_and_the_known_keys(tmp_path):
+    """#580: only `order` is read from [identity]; any other key would silently do nothing."""
+    text = STUDY_TOML.replace('model", "seed"]\n', 'model", "seed"]\nseparator = "/"\n', 1)
+    assert "separator" in text
+    with pytest.raises(ConfigError) as caught:
+        load_text(tmp_path, text)
+    assert str(caught.value) == (
+        f"{tmp_path / 'study.toml'}: [identity]: key 'separator' is not a known key; known keys: order"
+    )
+
+
+def test_a_misspelt_order_under_identity_is_refused_as_an_unknown_key_not_as_a_missing_one(tmp_path):
+    """#580: `orders` in place of `order` names the misspelt key, with the key it should be."""
+    with pytest.raises(ConfigError, match=r"\[identity\]: key 'orders' is not a known key; known keys: order"):
+        load_text(tmp_path, STUDY_TOML.replace("order =", "orders =", 1))
+
+
 def test_a_schema_built_in_code_is_validated_like_a_loaded_one():
     with pytest.raises(ConfigError, match=r"<schema>: .*key 'tools' is missing"):
         FactorSchema({"tools": ["a"]}, ["task", "tools", "model", "seed"], {"c": {}})

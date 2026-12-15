@@ -97,6 +97,7 @@ DATA_PATH_FACTOR = "data_path"
 TREATMENT_KEY = "infrastructure_is_treatment"
 TASKS_KEY = "tasks"
 EXCLUSIVE_KEY = "exclusive"
+IDENTITY_KEYS = ("order",)  # the keys of study.toml's [identity] table
 # A factor name becomes part of a SQL column name in the store, so it is held to a plain identifier.
 _NAME_RE = re.compile(r"[a-z][a-z0-9_]{0,31}")
 _SEPARATOR = "|"
@@ -560,7 +561,9 @@ def load_factor_schema(path: str | os.PathLike[str]) -> FactorSchema:
             if "levels" not in table.data:
                 raise table.fail("levels", "is required")
             declared[name] = table.strings("levels")
-    order = _table(top, "identity", "[identity]").strings("order")
+    identity = _table(top, "identity", "[identity]")
+    identity.reject_unknown(IDENTITY_KEYS)  # a misspelt key would otherwise do nothing (#580)
+    order = identity.strings("order")
     conditions, treatment, tasks, exclusive = {}, {}, {}, {}
     settings = (TREATMENT_KEY, TASKS_KEY, EXCLUSIVE_KEY)
     all_conditions = _table(top, "conditions", "[conditions]")

@@ -58,8 +58,9 @@ is record keys joined by dots. Each pattern and each field is declared once. A d
 hash is in the campaign fingerprint, so a campaign resumed under another declaration is refused.
 
 Everything is validated when it is loaded, with messages that name the file and the key: the models of the plan are in
-the model table, the `[scheduler]` health and identity kinds are kinds known once the platforms are imported, and the
-cluster each preregistered contrast and one-arm estimate names is an attribute of every task. Nothing is run.
+the model table, the `[scheduler]` health and identity kinds are kinds known once the platforms are imported and no
+condition's treatment, and the cluster each preregistered contrast and one-arm estimate names is an attribute of every
+task. Nothing is run.
 """
 
 import hashlib
@@ -298,12 +299,13 @@ def _declared_kinds(top: Section) -> dict[str, StudyKind]:
     return declared
 
 
-def _check_scheduler_kinds(campaign: CampaignConfig) -> None:
-    """Refuse a `[scheduler]` health or identity kind the vocabulary does not hold, naming campaign.toml and the key.
+def _check_scheduler_kinds(campaign: CampaignConfig, schema: FactorSchema) -> None:
+    """Refuse a `[scheduler]` health or identity kind the vocabulary does not hold, or one a condition declares as its
+    treatment, naming campaign.toml and the key (and, for the second, the condition).
 
     Called once the study's platforms are imported and its own kinds are in scope, so the kinds named here are the ones
-    the scheduler will find when the study runs. Whether a condition declares one as its treatment stays the
-    scheduler's check (`SchedulerConfig.check_kinds`), which also runs when the campaign starts.
+    the scheduler will find when the study runs. The scheduler holds the same rule as a backstop for a campaign built
+    in code (`SchedulerConfig.check_kinds`, a ValueError when the campaign starts); this is the refusal at load (#580).
     """
     known = infra_kinds()
     section = Section({}, campaign.source, "[scheduler]")
@@ -314,6 +316,14 @@ def _check_scheduler_kinds(campaign: CampaignConfig) -> None:
                 f"names a kind that is not an infrastructure kind{close_match(kind, known)}; the kinds known here "
                 f"are: {', '.join(known)}. A platform's kinds are known once its module is listed in [study] "
                 f"platforms of {STUDY_FILE}, and the study's own are the ones it declares in [study.{KINDS_KEY}]",
+            )
+    for key, kind in campaign.scheduler.kind_roles.items():
+        refused = schema.refused_treatment({kind: key})
+        if refused is not None:
+            raise section.fail(
+                key,
+                f"names {kind!r}, which condition {refused[0]!r} declares as its treatment in {STUDY_FILE}: a failed "
+                "health check or a changed endpoint would be scored as that condition's fault; name another kind",
             )
 
 
@@ -416,7 +426,7 @@ def load_study(path: str | os.PathLike[str]) -> StudyConfig:
         tasks = _tasks(top, study_file)
         models = load_models(root / MODELS_FILE)
         campaign = load_campaign(root / CAMPAIGN_FILE)
-        _check_scheduler_kinds(campaign)
+        _check_scheduler_kinds(campaign, schema)
         _check_models(campaign, models)
         check_unit_caps(campaign)
         loaded = prereg.load(root / PREREG_FILE, schema)
@@ -456,9 +466,9 @@ def check_study(study: StudyConfig) -> None:
       holds against the vocabulary of that scope, a treatment kind that is a fault on one target still names its
       target (C34), a kind unknown to the config is refused, and so is a schema whose conditions were edited after it
       was built, whose lookup of a run's condition and digest then no longer match them;
-    - the `[scheduler]` health and identity kinds are known, every model of the campaign is in the model table, each
-      contrast's and one-arm estimate's cluster is an attribute of every task, a campaign that shards by model and
-      has a budget shares it;
+    - the `[scheduler]` health and identity kinds are known and no condition declares either as its treatment, every
+      model of the campaign is in the model table, each contrast's and one-arm estimate's cluster is an attribute of
+      every task, a campaign that shards by model and has a budget shares it;
     - the plan expands: no list is empty or repeats, a seed is an integer, and a task a condition names is a task of
       the plan, so a cut of the tasks that leaves a condition naming one it dropped is refused here and not at the
       first run (every refusal is a ConfigError, the plan's own named for campaign.toml);
@@ -481,7 +491,7 @@ def check_study(study: StudyConfig) -> None:
             raise declared.fail(kind, f"cannot be declared: {error}") from None
     with study_kinds(study.kinds):
         study.schema.rebuilt()
-        _check_scheduler_kinds(study.campaign)
+        _check_scheduler_kinds(study.campaign, study.schema)
         _check_models(study.campaign, study.models)
         _check_clusters(study.name, study.tasks, study.prereg)
         _check_plan(study)

@@ -8,7 +8,7 @@ import pytest
 
 from expcore.config.loading import ConfigError
 from expcore.plugin import ToolSpec
-from expcore.study.config import find_study_root, load_study
+from expcore.study.config import check_study, find_study_root, load_study
 from expcore.study.pipeline import fingerprint_of
 from expcore.study.plugin import StudyContext, load_plugin, tools_sha256
 
@@ -74,6 +74,36 @@ def test_a_misspelt_table_of_study_toml_is_refused_naming_it_and_the_known_table
     tables the core reads, as each of its tables is to its keys."""
     edit(study_dir, "study.toml", "[tasks.lake]", '[tasks_extra]\nnote = "x"\n\n[tasks.lake]')
     refused(study_dir, "study.toml", "'tasks_extra'", "not a known key", "conditions, factors, identity, study, tasks")
+
+
+def test_an_unknown_key_under_identity_in_study_toml_is_refused_when_the_study_loads(study_dir):
+    """#580: the factor schema reads `order` from [identity] and nothing else; the study's load refuses the rest."""
+    edit(study_dir, "study.toml", "[identity]\n", '[identity]\nsort = "alphabetical"\n')
+    refused(study_dir, "study.toml", "[identity]", "key 'sort'", "not a known key", "known keys: order")
+
+
+@pytest.mark.parametrize(("key", "default"), [("health_kind", "sandbox"), ("identity_kind", "endpoint")])
+def test_a_scheduler_kind_a_condition_declares_as_its_treatment_is_refused_at_load_naming_the_condition(
+    study_dir, key, default
+):
+    """#580: a failed health check or a changed endpoint charged as the condition's treatment would be scored as the
+    condition's fault. The scheduler's constructor held this as a raw ValueError when `run` started; the load holds
+    it, naming campaign.toml, the key and the condition."""
+    edit(study_dir, "campaign.toml", f'{key} = "{default}"', f'{key} = "knowledge"')
+    refused(study_dir, "campaign.toml", "[scheduler]", f"key '{key}'", "'knowledge'", "'relay-down'", "study.toml")
+
+
+def test_a_scheduler_kind_no_condition_declares_loads_and_a_study_built_in_code_is_held_to_the_same_rule(study_dir):
+    """#580: the same refusal for a `StudyConfig` cut in code (`check_study`), which has no file to load again."""
+    edit(study_dir, "campaign.toml", 'health_kind = "sandbox"', 'health_kind = "tool_plane_integrity"')
+    study = load_study(study_dir)
+    check_study(study)
+    scheduler = dataclasses.replace(study.campaign.scheduler, identity_kind="knowledge")
+    cut = dataclasses.replace(study, campaign=dataclasses.replace(study.campaign, scheduler=scheduler))
+    with pytest.raises(ConfigError) as caught:
+        check_study(cut)
+    for fragment in ("campaign.toml", "[scheduler]", "key 'identity_kind'", "'knowledge'", "'relay-down'"):
+        assert fragment in str(caught.value)
 
 
 def test_a_cap_on_a_unit_no_model_counts_in_is_refused_naming_the_units(study_dir):
