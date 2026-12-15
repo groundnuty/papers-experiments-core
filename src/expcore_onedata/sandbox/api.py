@@ -3,7 +3,8 @@
 
 The interface is the architecture's `Sandbox` (`start`, `exec`, `collect`, `stop`, `metadata`) with one `ExecResult`
 type. The platform layer implements it over containers (`expcore_onedata.sandbox.sandbox.DockerSandbox`); a test, or a
-platform on other infrastructure, implements the same protocol without inheriting from anything.
+platform on other infrastructure, implements the same protocol without inheriting from anything. Both backends also
+have `fetch`, one file the agent left outside the collected outputs, copied after the collection (`FileFetch`).
 
 The data path of a run is one of three kinds. The study's `data_path` factor names its levels in the study's own words;
 `platform.toml` maps each level to one of these kinds, so no study name is written in code.
@@ -266,6 +267,26 @@ class InfraReadings(Protocol):
     def mount_log(self) -> dict[str, Any] | None: ...
 
     def mount_errors(self) -> dict[str, Any] | None: ...
+
+
+@runtime_checkable
+class FileFetch(Protocol):
+    """What a study's harness may copy out after `collect` and before `stop`, on both backends (`DockerSandbox`,
+    `ApptainerSandbox`): one file the agent left outside the collected outputs (`fetch.py`).
+
+    `fetch(path, base)` takes the absolute path the agent saw, under `/tmp`, or under `/work` but not `/work/output`,
+    and copies that regular file by the collection's rules (`copyout`) to `base/tmp/...` or `base/work/...`, returning
+    the copy's path (absolute), or None: before the collection, after an `exec` that began or ended since it began,
+    while an `exec` or another collection runs, or after the stop, for a path outside both or one that holds the
+    data-path token, a file that is absent, a link, a special file, a directory, a file with another link or too big,
+    and a copy that holds the token (removed). Each call is one line of `base/fetched.jsonl`, or the fetch fails; a
+    fetch removes only the file it created, never one another put at its destination. It never raises for what the
+    agent did; the harness's own failure raises `InfraError` of kind `output_collection`, as a collection's does. No
+    `exec` or `collect` begins while it runs. No cell runs and nothing is added to the sandbox: only the collection's
+    own copy helper runs (with an image work disk, in the collection's one-shot execs of the image), after every process
+    of the agent's is gone, so the agent cannot observe it."""
+
+    def fetch(self, path: str, base: str | Path) -> Path | None: ...
 
 
 @dataclasses.dataclass(frozen=True)
