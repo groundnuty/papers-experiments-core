@@ -1309,13 +1309,17 @@ class ApptainerSandbox:
     def _fetch_copy(
         self, place: str, rel: str, dst: Path, accepted: Callable[[], None], made: Callable[[int, int], None]
     ) -> bool:
-        """`fetch`'s copy of one file: /tmp with copyout's rules as the run's other trees of the harness's own (no mode
-        given back), /work as the collection copies it (`restore_locked`): out of the image through the collection's own
-        execs of it (`collect.Collection.image_host`), into its staging directory, then placed at `dst` as a file
-        created anew (`fetch.place`), never moved over what another put there."""
+        """`fetch`'s copy of one file: /tmp and /work are both the agent's own trees, written as the driver's uid, so
+        each is copied as the collection copies /work (`restore_locked`: the owner's read bit given back to what the
+        agent locked, as Docker's helper, which runs as root, reads it). /tmp is the run's `tmp/` on the host; /work
+        out of the image through the collection's own execs of it (`collect.Collection.image_host`), into its staging
+        directory, then placed at `dst` as a file created anew (`fetch.place`), never moved over what another put
+        there."""
         if place == FETCH.TMP:
             cap = self.s.limits.tmp_bytes
-            return FETCH.copy_one(self.node, self.dir / "tmp", rel, dst, accepted=accepted, made=made, max_bytes=cap)
+            return FETCH.copy_one(
+                self.node, self.dir / "tmp", rel, dst, accepted=accepted, made=made, max_bytes=cap, restore_locked=True
+            )
         cap = self.s.limits.work_disk_bytes
         if self.work_image:
             with self.collection.image_host() as (host, staging):  # the collection's own execs of the image

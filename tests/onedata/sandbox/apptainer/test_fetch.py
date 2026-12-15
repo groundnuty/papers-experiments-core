@@ -13,6 +13,7 @@ import pytest
 from apptainer_support import LIMITS, TOKEN, make_settings, make_spec, start
 from concurrent_collections import WAIT_S, Parked, decide_together
 from fake_node import FakeNode
+from locked_work import lock, locked_afterwards, needs_unprivileged, not_the_owner
 from sandbox_support import after_first, is_listing
 
 from expcore.errors import InfraError
@@ -152,6 +153,71 @@ def test_what_cannot_be_copied_safely_from_tmp_is_none_with_why_recorded(node, t
         assert box.fetch("/tmp/result.json", base) is None
         assert outcome(base) == f"refused:{what}"
         assert not (base / "tmp" / "result.json").exists()
+        assert box.keep_evidence is False
+    finally:
+        box.stop()
+
+
+@pytest.fixture
+def unlocked_afterwards(tmp_path):
+    yield from locked_afterwards(lambda: tmp_path)
+
+
+def _agent_locks(box, where: str, what: str) -> None:
+    """What the agent, which owns everything under `tmp/` and `work/`, can do: leave the file `notes/result.json`
+    with every bit cleared (`what` = "file"), or its directory `notes` cleared (`what` = "directory")."""
+    notes = box.dir / where / "notes"
+    notes.mkdir(parents=True)
+    (notes / "result.json").write_bytes(CONTENT)
+    lock(notes / "result.json" if what == "file" else notes)
+
+
+@needs_unprivileged
+@pytest.mark.parametrize("what", ["file", "directory"])
+@pytest.mark.parametrize("where", ["tmp", "work"])
+def test_a_file_the_agent_locked_is_copied_from_tmp_as_from_work(node, tmp_path, unlocked_afterwards, where, what):
+    """The agent owns the run's `tmp/` as it owns `work/` and can clear the bits of a file or a directory of either;
+    the copy helper, which runs as the driver's uid, gives the owner its read bit back (`copyhelper.py`), so a file the
+    agent locked is copied from /tmp as Docker's root helper copies it, and as it is from /work. (The collection lists
+    all of `work/` and gives back what it finds locked there, but never touches `tmp/`: the file is locked after it, as
+    the fetch finds it, so that /work shows the fetch's own restore too.)"""
+    box = start(node, make_settings(tmp_path))
+    try:
+        box.collect(tmp_path / "evidence")
+        _agent_locks(box, where, what)
+        base = tmp_path / "fetched"
+        got = box.fetch(f"/{where}/notes/result.json", base)
+        assert got == base / where / "notes" / "result.json"
+        assert got.read_bytes() == CONTENT
+        assert records(base) == [
+            {
+                "path": f"/{where}/notes/result.json",
+                "outcome": "copied",
+                "bytes": len(CONTENT),
+                "sha256": hashlib.sha256(CONTENT).hexdigest(),
+            }
+        ]
+    finally:
+        box.stop()
+
+
+@needs_unprivileged
+@pytest.mark.parametrize("where", ["tmp", "work"])
+def test_a_locked_file_whose_bits_cannot_be_given_back_is_refused_and_nothing_is_copied(
+    node, tmp_path, monkeypatch, unlocked_afterwards, where
+):
+    """Where the helper is not the owner (as another uid's), a file the agent locked cannot be read: it is the agent's
+    refusal, named as the collection names it, never a copy and never the harness's failure."""
+    box = start(node, make_settings(tmp_path))
+    try:
+        box.collect(tmp_path / "evidence")
+        _agent_locks(box, where, "file")
+        source = copyout._helper_source()
+        monkeypatch.setattr(copyout, "_helper_source", lambda: not_the_owner(source))
+        base = tmp_path / "fetched"
+        assert box.fetch(f"/{where}/notes/result.json", base) is None
+        assert outcome(base) == f"refused:{copyout.UNREADABLE}"
+        assert not (base / where).exists()
         assert box.keep_evidence is False
     finally:
         box.stop()

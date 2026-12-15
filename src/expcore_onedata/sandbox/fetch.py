@@ -9,8 +9,8 @@ nothing fetchable, the last one to end deciding; no `exec` or `collect` begins w
 `exec` runs is refused). It is collection only: no cell runs and nothing is added to the sandbox; the only processes are
 the collection's own copy helper (as root on Docker; as the driver on Apptainer, with `work_disk = "image"` in the
 collection's one-shot execs of the image, each mounting it anew as the collection's do); the only change to the run's
-files is the collection's own (on Apptainer, the owner's read bit given back to an entry of /work the agent locked,
-`copyhelper.py`); nothing of it goes in the run's metadata; and nothing of the agent's runs to observe it.
+files is the collection's own (on Apptainer, the owner's read bit given back to an entry of /work or /tmp the agent
+locked, `copyhelper.py`); nothing of it goes in the run's metadata; and nothing of the agent's runs to observe it.
 
 * `path` is the absolute path the agent saw, read lexically (`locate`): under `/tmp`, or under `/work` but not under
   `/work/output`; no empty, '.' or '..' name, no NUL, no name longer than `NAME_MAX` bytes and no path longer than
