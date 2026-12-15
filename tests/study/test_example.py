@@ -1,5 +1,6 @@
 """The example study as the installed core carries it: `python -m expcore example DEST` writes it out."""
 
+import dataclasses
 import json
 import shutil
 import tomllib
@@ -125,3 +126,42 @@ def test_the_wheel_carries_the_example_and_the_public_token_hashes_and_leaves_ou
     assert wheel["sources"]["examples"] == "expcore/examples"  # where example_source looks in an installed core
     assert wheel["force-include"]["tests/data/study_tokens.sha256"] == "expcore/provenance/study_tokens.sha256"
     assert "out/" in (ROOT / "examples" / "tiny_study" / ".gitignore").read_text(encoding="utf-8").split()
+
+
+def _identity(**changes):
+    from expcore.provenance import core_identity
+
+    base = core_identity.CoreIdentity(commit="unknown", tree=None, dirty=True, python_sha256="0" * 64, source="none")
+    return dataclasses.replace(base, **changes)
+
+
+def test_the_command_warns_at_once_that_run_will_refuse_a_core_of_unknown_commit(tmp_path, capsys, monkeypatch):
+    """A core installed from an archive (no git, no build identity) is refused by `run`; `example` says so when it
+    writes the study, with how to install the core, so the first `run` is not the first word of it (#569)."""
+    from expcore.provenance import core_identity
+
+    monkeypatch.setattr(core_identity, "current", lambda: _identity(why="built without git"))
+    assert main(["example", str(tmp_path / "fresh")]) == 0
+    err = capsys.readouterr().err
+    assert "warning: run will refuse this core: its commit is unknown (built without git)" in err
+    assert "a checkout, a git URL, or a wheel built from either" in err
+
+
+def test_the_command_warns_when_the_installed_core_is_stale(tmp_path, capsys, monkeypatch):
+    from expcore.provenance import core_identity
+
+    stale = _identity(
+        commit="a" * 40, tree="b" * 40, source="build", stale=True, why="its source differs from its build"
+    )
+    monkeypatch.setattr(core_identity, "current", lambda: stale)
+    assert main(["example", str(tmp_path / "fresh")]) == 0
+    assert "warning: run will refuse this core: the installed core is stale" in capsys.readouterr().err
+
+
+def test_the_command_says_nothing_more_for_a_known_clean_core(tmp_path, capsys, monkeypatch):
+    from expcore.provenance import core_identity
+
+    clean = _identity(commit="a" * 40, tree="b" * 40, dirty=False, source="checkout")
+    monkeypatch.setattr(core_identity, "current", lambda: clean)
+    assert main(["example", str(tmp_path / "fresh")]) == 0
+    assert capsys.readouterr().err == ""

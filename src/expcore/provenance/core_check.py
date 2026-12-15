@@ -42,6 +42,18 @@ def require_core(what: str, *, allow_dirty: bool = False) -> core_identity.CoreI
     return found
 
 
+def core_warning() -> str | None:
+    """What `run` will refuse in the core in use, said at once by a command that does not refuse it (`example`), so a
+    newcomer learns it before the first run (#569); None when the core is known and not stale. A dirty core is not
+    named: `run` refuses it only without `--allow-dirty`, and its refusal says how to proceed."""
+    found = core_identity.current()
+    if not found.known:
+        return f"run will refuse this core: its commit is unknown ({found.why}); {INSTALL_HINT}"
+    if found.stale:
+        return f"run will refuse this core: the installed core is stale ({found.why}); install it again"
+    return None
+
+
 def recorded_core_problem(env: object) -> str | None:
     """Why a recorded environment's core cannot back a package, or None: its commit is unknown, or it was dirty. An
     environment of the earlier form, or one without sources (an anonymised package's), records no dirt to read."""
