@@ -6,6 +6,8 @@ How to build a study on the core: start it, configure it, declare its design, ru
 
 A study is its own git repository that depends on the core by tag and copies nothing from it. Start from the example: make a new repository, add the core, write the example out of the installed core into a directory of its own (`my-study` below; every later command runs from the repository's root), commit it, and change the names and the behaviour while keeping the shape.
 
+The core needs Python 3.12 or later. Until its first release is tagged, the tag `v0.1.0` below does not exist yet: add the core from a git checkout instead (`uv add <path to a git checkout of the core>`), as the README's quick start does.
+
 ```sh
 git init --quiet my-project
 cd my-project
@@ -1158,6 +1160,8 @@ uv run python -m expcore report my-study
 ```
 
 `analyze` scores every record anew, from the record and its side files alone, with the scorers the plugin returns, and writes `export.json`, `scores.json` and `analysis.json` under `my-study/out/`. Nothing reads an earlier score back, so `analyze` is also how a study is re-scored after a scorer changes: the scorer is code, so run `check` again first. `report` writes `report.md`: every contrast with its estimate, interval, equivalence margin and interval at 1 - 2 alpha (see section 6), raw and Holm-adjusted p-value and conclusion, the pairs it used and the pairs it is missing by cause, each condition's planned runs and how they ended, the infrastructure failures by condition (every condition, zeros included), the preregistration hash, the code identity, the core version and each scorer's version. `analysis.json` carries the same counts.
+
+The report's column "Arms (A vs B, A - B)" gives the direction of each contrast. With the default estimator (`wilcoxon_cluster_bootstrap`), the estimate is the mean over clusters of each cluster's mean difference A - B, not the difference of the two arms' overall means; the two differ when the clusters hold different numbers of pairs, since every cluster weighs the same.
 
 The infrastructure failure the example declares as treatment comes after the model's first turn, so it is an analysed attempt, marked as treatment with its kind, and it is scored as its condition's outcome. A scorer is a pure function of the record and of its side files: no model, no platform, no clock, no path. It returns named numeric outcomes, and an outcome it could not compute is `None`, never 0; a `not_determined` verdict leaves every outcome that depends on the unobserved state `None`.
 
