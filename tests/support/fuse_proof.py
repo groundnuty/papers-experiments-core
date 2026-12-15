@@ -7,7 +7,7 @@ their script and their checks from here, so a live run can differ from the dry r
 
 The facts are plain JSON with outcomes, counts, seconds, labels and hashes: never a token, an address, a host or a
 configured path. A file is named by its space's label and its path below the space, as the record names it.
-`problems(facts)` lists what is wrong with them, P1 to P12 of the plan (`e2e/fuse-abort-helios-proof-plan.private.md`);
+`problems(facts)` lists what is wrong with them, P1 to P12 of the private plan (in `e2e/`, not in the repository);
 an empty list is the proof. A check whose facts are missing is a problem, never a pass ("path not exercised").
 """
 
