@@ -133,6 +133,7 @@ from expcore.records.rescore import rescore, scorer_name, scorer_version
 from expcore.replay.check import (
     CHECK_FILE,
     BatchNotVerified,
+    batch_files,
     require_current_check,
     verify_batch,
     what_records_need,
@@ -694,6 +695,11 @@ def _check_batch_of(
     directory = Path(batch)
     if not directory.is_dir():
         raise Refused(f"{directory}: no batch of records here; run the study first")
+    if not batch_files(directory).records:  # passing "0 of 0" would vouch for a study that recorded nothing (#580)
+        raise Refused(
+            f"{directory}: the batch holds no record, so there is nothing to check; the study's executor must write "
+            "each attempt's record into request.run_dir, as the example's does"
+        )
     store = out_dir(study) / STATE_FILE
     if (out_dir(study) / MERGE_FILE).is_file():
         if store.is_file():

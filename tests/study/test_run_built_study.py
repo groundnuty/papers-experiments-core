@@ -227,6 +227,18 @@ def test_c37_a_task_without_the_attribute_a_contrast_clusters_by_is_refused(tmp_
     assert not (loaded.root / "out").exists()
 
 
+def test_check_refuses_a_batch_that_holds_no_record(tmp_path, clean_environment):
+    """#580: an executor that writes no record left `run` at exit 0 and `check` reporting 0 of 0 records passed, so
+    nothing said the study recorded nothing until `analyze`; `check` now refuses an empty batch, saying why."""
+    root = make_copy(tmp_path, "empty-batch")
+    runs = root / "out" / "runs"
+    runs.mkdir(parents=True)
+    code, errors = cli(clean_environment, "check", str(runs))
+    assert code == 1
+    assert "the batch holds no record, so there is nothing to check" in errors
+    assert "write each attempt's record into request.run_dir" in errors
+
+
 def test_c37_a_scheduler_kind_the_vocabulary_lacks_is_refused_naming_campaign_toml_and_the_key(tmp_path):
     """C37: the kinds the scheduler charges its own failures to must be known kinds."""
     loaded = load_study(make_copy(tmp_path, "scheduler-kind"))

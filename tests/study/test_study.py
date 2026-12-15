@@ -252,9 +252,13 @@ class Scorer:
         return {}
 
 
+async def executor(request):
+    raise NotImplementedError("never run: these tests only load the plugin")
+
+
 def build(context):
     hashes = {c: "0" * 64 for c in context.study.schema.conditions}
-    return StudyPlugin(executor=None, scorers=SCORERS, prompts=PROMPTS or hashes, tools=hashes)
+    return StudyPlugin(executor=executor, scorers=SCORERS, prompts=PROMPTS or hashes, tools=hashes)
 """
 
 
@@ -270,6 +274,24 @@ def test_a_plugin_that_repeats_a_scorer_or_leaves_a_condition_out_is_refused(stu
     source = STUB_PLUGIN.replace("SCORERS", scorers).replace("PROMPTS", prompts)
     (study_dir / "plugin.py").write_text(source, encoding="utf-8")
     with pytest.raises(ConfigError, match=fragment):
+        load_plugin(context(study_dir))
+
+
+def test_a_plugin_without_an_executor_is_refused_when_it_loads(study_dir):
+    """#580: an executor of None loaded, and every attempt then ended as a harness error; it is refused at load."""
+    source = STUB_PLUGIN.replace("SCORERS", "[Scorer()]").replace("PROMPTS", "None")
+    (study_dir / "plugin.py").write_text(source.replace("executor=executor", "executor=None"), encoding="utf-8")
+    with pytest.raises(ConfigError, match=r"plugin\.py: the plugin's executor must be a RunExecutor.*not a NoneType"):
+        load_plugin(context(study_dir))
+
+
+def test_a_scorer_object_without_a_name_is_refused_when_the_plugin_loads(study_dir):
+    """#580: a scorer object needs a `name` (only a plain function is named by itself); one without it stopped `run`
+    with a raw RecordError traceback, and is now a refusal that says what to add."""
+    nameless = '\n\nclass Nameless:\n    version = "1"\n\n    def score(self, record):\n        return {}\n'
+    source = STUB_PLUGIN.replace("SCORERS", "[Nameless()]").replace("PROMPTS", "None") + nameless
+    (study_dir / "plugin.py").write_text(source, encoding="utf-8")
+    with pytest.raises(ConfigError, match=r"plugin\.py: scorer .* has no name: give a scorer object a `name`"):
         load_plugin(context(study_dir))
 
 

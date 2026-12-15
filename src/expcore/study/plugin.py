@@ -41,6 +41,7 @@ from expcore.provenance.codestamp import covered_files
 from expcore.provenance.environment import EnvironmentUnknown, closure
 from expcore.records.build import redactor_for
 from expcore.records.rescore import Scorer, SideFileScorer, scorer_name, scorer_version
+from expcore.records.schema import RecordError
 from expcore.study.config import DATA_PATH_FACTOR_KEY, OUT_DIR, STUDY_FILE, StudyConfig, StudyIdentity
 from expcore.study.plugin_import import (
     PLUGIN_MODULE_PREFIX,
@@ -368,7 +369,12 @@ def call_builder(context: StudyContext, module: ModuleType, name: str, *, scorer
 
 def check_scorers(file: Any, plugin: StudyPlugin) -> None:
     """Refuse a plugin with no scorer, or with two of one name: the one thing every use of a plugin needs of it."""
-    names = [scorer_name(s) for s in plugin.scorers]
+    try:
+        names = [scorer_name(s) for s in plugin.scorers]
+    except RecordError as error:  # a scorer object with no `name`: say so at load, not as a traceback (#580)
+        raise ConfigError(
+            f"{file}: {error}: give a scorer object a `name` attribute (a plain function is named by its own name)"
+        ) from None
     if not names or len(set(names)) != len(names):
         raise ConfigError(f"{file}: the plugin needs at least one scorer, and their names must differ: {names}")
 
@@ -377,6 +383,11 @@ def _check(file: Any, study: StudyConfig, plugin: StudyPlugin) -> None:
     """Refuse a plugin that does not cover the study: no scorer or one twice (`check_scorers`), a condition without a
     prompt or tool hash, a model whose backend nothing can build."""
     check_scorers(file, plugin)
+    if not callable(plugin.executor):  # None would load and make every attempt a harness error (#580)
+        kind = type(plugin.executor).__name__
+        raise ConfigError(
+            f"{file}: the plugin's executor must be a RunExecutor, an object called with each RunRequest, not a {kind}"
+        )
     for label, hashes in (("prompts", plugin.prompts), ("tools", plugin.tools)):
         missing = [c for c in study.schema.conditions if c not in hashes]
         if missing:
