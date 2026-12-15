@@ -246,7 +246,7 @@ def test_a_one_arm_estimate_s_cluster_that_one_task_lacks_is_refused_when_the_st
     study_toml = root / "study.toml"
     text = study_toml.read_text(encoding="utf-8")
     for task in ("lake", "river", "hill"):  # every task but dune
-        text = text.replace(f"[tasks.{task}]\n", f"[tasks.{task}]\nterrain = \"flat\"\n", 1)
+        text = text.replace(f"[tasks.{task}]\n", f'[tasks.{task}]\nterrain = "flat"\n', 1)
     study_toml.write_text(text, encoding="utf-8")
     prereg = root / "preregistration.toml"
     estimate = '\n[descriptives.accuracy-alone]\nconditions = ["baseline"]\noutcome = "accuracy"\ncluster = "terrain"\n'
