@@ -43,14 +43,66 @@ def entries(text: str) -> list[tuple[str, str, str]]:
     return found
 
 
+def collected_docstrings(tree: ast.Module) -> dict[str, str]:
+    """The docstring of every test pytest collects from a module, by its node id within the file.
+
+    That is a module-level function named `test*` (key `test_x`) and a method named `test*` of a module-level class
+    named `Test*` (key `TestC::test_x`). A function nested in another, a nested class, and a method of any other class
+    are no test of the file, so they are not indexed and no name used twice can hide another.
+    """
+    functions = ast.FunctionDef | ast.AsyncFunctionDef
+    found = {}
+    for node in tree.body:
+        if isinstance(node, functions) and node.name.startswith("test"):
+            found[node.name] = ast.get_docstring(node) or ""
+        elif isinstance(node, ast.ClassDef) and node.name.startswith("Test"):
+            for member in node.body:
+                if isinstance(member, functions) and member.name.startswith("test"):
+                    found[f"{node.name}::{member.name}"] = ast.get_docstring(member) or ""
+    return found
+
+
 @functools.cache
 def docstrings(path: str) -> dict[str, str]:
-    """Function name to docstring of every function of a test file."""
-    tree = ast.parse((ROOT / path).read_text(encoding="utf-8"))
-    return {
-        node.name: ast.get_docstring(node) or ""
-        for node in ast.walk(tree)
-        if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef)
+    return collected_docstrings(ast.parse((ROOT / path).read_text(encoding="utf-8")))
+
+
+NESTED_SCOPES = '''
+def helper():
+    def test_inner():
+        """C01: a function nested in a helper."""
+
+class TestThing:
+    def test_a(self):
+        """C02: a method of a Test class."""
+
+    def helper(self):
+        """C07: not a test."""
+
+    class TestNested:
+        def test_deep(self):
+            """C03: a method of a nested class."""
+
+class Plain:
+    def test_a(self):
+        """C04: a method of a class pytest does not collect."""
+
+async def test_top():
+    """C05: a top-level coroutine."""
+
+    def test_top():
+        """C06: nested, under the same name."""
+
+def test_without_a_docstring():
+    pass
+'''
+
+
+def test_only_top_level_tests_and_the_methods_of_test_classes_are_indexed_by_their_node_id():
+    assert collected_docstrings(ast.parse(NESTED_SCOPES)) == {
+        "TestThing::test_a": "C02: a method of a Test class.",
+        "test_top": "C05: a top-level coroutine.",
+        "test_without_a_docstring": "",
     }
 
 
