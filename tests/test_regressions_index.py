@@ -12,12 +12,20 @@ import functools
 import re
 from pathlib import Path
 
+import pytest
+
 ROOT = Path(__file__).resolve().parents[1]
 INDEX = ROOT / "docs" / "regressions.md"
 ARCHIVE = ROOT / "docs" / "archive" / "regressions-narrative.md"
 ENTRY = re.compile(r"^\*\*([A-Z]\d{2})\. (.+?)\*\*")
 ENTRY_START = re.compile(r"^\*\*[A-Z]\d{2}\. ")
-LINK = re.compile(r"\[Narrative\]\(archive/regressions-narrative\.md#([^)]+)\)")
+CODE = r"`[^`\s]+`"
+# An index entry from the first character to the last: the bold id and title, the tests clause, the link, nothing else.
+INDEX_ENTRY = re.compile(
+    r"^\*\*(?P<id>[A-Z]\d{2})\. (?P<title>(?:(?!\*\*).)+)\*\* "
+    rf"Tests(?: \((?P<total>\d+) in (?P<files>\d+) (?P<noun>files?)\))?: (?P<clause>none yet|{CODE}(?:, {CODE})*)\. "
+    r"\[Narrative\]\(archive/regressions-narrative\.md#(?P<anchor>[a-z0-9-]+)\)$"
+)
 TEST_REF = re.compile(r"`(tests/[^`:]+\.py)::([^`]+)`")
 ID = re.compile(r"([A-Z]\d{2})\b")
 
@@ -51,14 +59,81 @@ def test_the_index_holds_the_narratives_ids_titles_and_groups_in_its_order():
     assert narrative, "the narrative has no entry"
     assert [i for _, i, _ in index] == [i for _, i, _ in narrative]
     assert index == narrative
+    groups = list(dict.fromkeys(group for group, _, _ in narrative))
+    assert [line for line in INDEX.read_text(encoding="utf-8").split("\n") if line.startswith("## ")] == groups
 
 
-def test_an_index_entry_is_one_line_so_that_no_narrative_grows_back_into_it():
-    lines = INDEX.read_text(encoding="utf-8").split("\n")
-    for number, line in enumerate(lines):
-        if ENTRY.match(line):
-            following = lines[number + 1] if number + 1 < len(lines) else ""
-            assert following == "", f"{line[:5]} continues on the next line: the narrative belongs in the archive"
+def index_problems(text: str) -> list[str]:
+    """What lets a narrative grow back into the index.
+
+    After the opening (everything before the first group heading) a line is an index entry, from its bold id to its
+    link and no further, a `## ` group heading or blank; an entry is followed by a blank line.
+    """
+    problems, lines, opening = [], text.split("\n"), True
+    for number, line in enumerate(lines, 1):
+        if line.startswith("## "):
+            opening = False
+        elif opening or not line:
+            continue
+        elif not INDEX_ENTRY.match(line):
+            problems.append(f"line {number} ({line[:60]!r}) is not an index entry, a group heading or blank")
+        elif number < len(lines) and lines[number]:
+            problems.append(f"line {number} ({line[:5]}) is followed by a line that is not blank")
+    return problems
+
+
+def test_every_line_after_the_opening_is_an_index_entry_a_group_heading_or_blank():
+    """No narrative, on an entry's line or in paragraphs of its own, fits in the index."""
+    assert index_problems(INDEX.read_text(encoding="utf-8")) == []
+
+
+LINK = "[Narrative](archive/regressions-narrative.md#b-model-backends)"
+REFS = "`tests/a.py::test_b01_x`, `tests/b.py::test_b01_y`"
+GOOD = f"**B01. Retry transient errors.** Tests (4 in 2 files): {REFS}. {LINK}"
+NARRATIVE = "*Learned:* a study met it, and the commit that fixed it made the loop wait."
+OPENING = "# Regression list\n\nThe opening is prose, in as many paragraphs as it needs.\n\nGroups: [B](#b-models)."
+
+
+def index_with(*body: str) -> str:
+    return OPENING + "\n\n## B. Model backends\n\n" + "\n\n".join(body) + "\n"
+
+
+def test_an_index_of_entries_under_group_headings_with_a_prose_opening_has_no_problem():
+    assert index_problems(index_with(GOOD, GOOD.replace("B01", "B02").replace("Tests (4 in 2 files)", "Tests"))) == []
+    assert index_problems(index_with("**B03. Nothing yet.** Tests: none yet. " + LINK)) == []
+
+
+@pytest.mark.parametrize(
+    "entry",
+    [
+        pytest.param(GOOD + " " + NARRATIVE, id="the narrative after the link"),
+        pytest.param(GOOD.replace("** Tests", "** " + NARRATIVE + " Tests"), id="the narrative before the tests"),
+        pytest.param(GOOD.replace("`tests/b.py::test_b01_y`", NARRATIVE), id="the narrative as the tests"),
+        pytest.param(GOOD.replace("(4 in 2 files)", "(4 in 2 files, all fast)"), id="the count with a note"),
+        pytest.param(GOOD.replace("[Narrative]", "[Narrative, in full]"), id="the link with a note"),
+        pytest.param(GOOD + "  ", id="trailing spaces"),
+        pytest.param(GOOD.replace("Tests (4 in 2 files): ", ""), id="no tests clause"),
+        pytest.param(GOOD.replace(" " + LINK, ""), id="no link"),
+        pytest.param(GOOD.replace(". [Narrative", ". See [Narrative"), id="a word before the link"),
+    ],
+)
+def test_an_entry_line_with_anything_besides_its_parts_is_found_out(entry):
+    assert index_problems(index_with(entry)) != []
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        pytest.param([GOOD, NARRATIVE], id="a narrative paragraph after an entry"),
+        pytest.param([GOOD, NARRATIVE, NARRATIVE + " It was fixed."], id="several narrative paragraphs"),
+        pytest.param([GOOD + "\n" + NARRATIVE], id="the narrative on the next line"),
+        pytest.param([GOOD, "- " + NARRATIVE], id="a list item"),
+        pytest.param([GOOD, "### Detail", NARRATIVE], id="a subheading"),
+        pytest.param([GOOD + "\n" + GOOD.replace("B01", "B02")], id="two entries without a blank line"),
+    ],
+)
+def test_text_after_the_opening_that_is_not_an_entry_or_a_group_heading_is_found_out(body):
+    assert index_problems(index_with(*body)) != []
 
 
 def slug(heading: str) -> str:
@@ -70,12 +145,10 @@ def test_every_narrative_link_reaches_the_group_of_the_archive_that_holds_its_id
     """The link is to a group heading, so a new narrative entry does not move any other entry's link."""
     group_of = {ident: group for group, ident, _ in entries(ARCHIVE.read_text(encoding="utf-8"))}
     for line in INDEX.read_text(encoding="utf-8").split("\n"):
-        match = ENTRY.match(line)
+        match = INDEX_ENTRY.match(line)
         if not match:
             continue
-        link = LINK.search(line)
-        assert link, f"{match.group(1)} has no narrative link"
-        assert link.group(1) == slug(group_of[match.group(1)]), f"{match.group(1)}: the link is not to its group"
+        assert match["anchor"] == slug(group_of[match["id"]]), f"{match['id']}: the link is not to its group"
 
 
 def test_every_test_an_entry_names_exists_and_starts_its_docstring_with_the_id():
