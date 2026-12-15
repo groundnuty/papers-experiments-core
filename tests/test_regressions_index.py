@@ -26,7 +26,8 @@ INDEX_ENTRY = re.compile(
     rf"Tests(?: \((?P<total>\d+) in (?P<files>\d+) (?P<noun>files?)\))?: (?P<clause>none yet|{CODE}(?:, {CODE})*)\. "
     r"\[Narrative\]\(archive/regressions-narrative\.md#(?P<anchor>[a-z0-9-]+)\)$"
 )
-TEST_REF = re.compile(r"`(tests/[^`:]+\.py)::([^`]+)`")
+TEST_REF = re.compile(r"`(tests/[\w/]+\.py)::((?:Test\w*::)?test\w*)`")
+MAX_TESTS = 2
 ID = re.compile(r"([A-Z]\d{2})\b")
 
 
@@ -63,11 +64,46 @@ def test_the_index_holds_the_narratives_ids_titles_and_groups_in_its_order():
     assert [line for line in INDEX.read_text(encoding="utf-8").split("\n") if line.startswith("## ")] == groups
 
 
+def parse_tests_clause(entry: re.Match[str]) -> tuple[list[tuple[str, str]], list[str]]:
+    """The (file, test) references of an entry's tests clause, and what is wrong with the clause.
+
+    The clause is "none yet" (with no count), or one to MAX_TESTS references `tests/<file>.py::<test>` from distinct
+    files, none under a `support` directory, each parsed whole, and, when there is a count, "N in M files" with
+    N >= M >= the number of references and the noun in agreement with M.
+    """
+    ident, clause, total = entry["id"], entry["clause"], entry["total"]
+    if clause == "none yet":
+        return [], ([f"{ident}: 'none yet' has a count of tests"] if total else [])
+    refs, problems = [], []
+    for part in clause.split(", "):
+        ref = TEST_REF.fullmatch(part)
+        if ref:
+            refs.append((ref[1], ref[2]))
+        else:
+            problems.append(f"{ident}: {part} is not a reference `tests/<file>.py::<test>` (or `::Class::<test>`)")
+    paths = [path for path, _ in refs]
+    if problems:
+        return refs, problems
+    if len(paths) > MAX_TESTS:
+        problems.append(f"{ident}: {len(paths)} tests named, at most {MAX_TESTS}")
+    if len(set(paths)) != len(paths):
+        problems.append(f"{ident}: two tests of one file named, each must be from a different file")
+    problems += [f"{ident}: {path} is a test helper, not a test file" for path in paths if "support" in path.split("/")]
+    if total:
+        count, files = int(total), int(entry["files"])
+        if not count >= files >= len(paths):
+            problems.append(f"{ident}: '{total} in {files}' cannot hold the {len(paths)} files named")
+        if (entry["noun"] == "file") != (files == 1):
+            problems.append(f"{ident}: '{files} {entry['noun']}' has the wrong noun")
+    return refs, problems
+
+
 def index_problems(text: str) -> list[str]:
-    """What lets a narrative grow back into the index.
+    """What lets a narrative grow back into the index, or an entry's tests clause say something false of itself.
 
     After the opening (everything before the first group heading) a line is an index entry, from its bold id to its
-    link and no further, a `## ` group heading or blank; an entry is followed by a blank line.
+    link and no further, a `## ` group heading or blank; an entry is followed by a blank line, and its tests clause
+    passes `parse_tests_clause`.
     """
     problems, lines, opening = [], text.split("\n"), True
     for number, line in enumerate(lines, 1):
@@ -77,9 +113,22 @@ def index_problems(text: str) -> list[str]:
             continue
         elif not INDEX_ENTRY.match(line):
             problems.append(f"line {number} ({line[:60]!r}) is not an index entry, a group heading or blank")
-        elif number < len(lines) and lines[number]:
-            problems.append(f"line {number} ({line[:5]}) is followed by a line that is not blank")
+        else:
+            problems += parse_tests_clause(INDEX_ENTRY.match(line))[1]
+            if number < len(lines) and lines[number]:
+                problems.append(f"line {number} ({line[:5]}) is followed by a line that is not blank")
     return problems
+
+
+def index_entries(text: str) -> list[re.Match[str]]:
+    """The parsed entry lines of the index. A line that starts like an entry and does not parse is a failure."""
+    found = []
+    for line in text.split("\n"):
+        if ENTRY_START.match(line):
+            match = INDEX_ENTRY.match(line)
+            assert match, f"{line[:60]!r} starts like an index entry and is not one"
+            found.append(match)
+    return found
 
 
 def test_every_line_after_the_opening_is_an_index_entry_a_group_heading_or_blank():
@@ -144,26 +193,73 @@ def slug(heading: str) -> str:
 def test_every_narrative_link_reaches_the_group_of_the_archive_that_holds_its_id():
     """The link is to a group heading, so a new narrative entry does not move any other entry's link."""
     group_of = {ident: group for group, ident, _ in entries(ARCHIVE.read_text(encoding="utf-8"))}
-    for line in INDEX.read_text(encoding="utf-8").split("\n"):
-        match = INDEX_ENTRY.match(line)
-        if not match:
-            continue
+    for match in index_entries(INDEX.read_text(encoding="utf-8")):
         assert match["anchor"] == slug(group_of[match["id"]]), f"{match['id']}: the link is not to its group"
 
 
 def test_every_test_an_entry_names_exists_and_starts_its_docstring_with_the_id():
+    """Every entry's tests clause is parsed, so a reference that does not parse is a failure, not a skipped one."""
     named = 0
-    for line in INDEX.read_text(encoding="utf-8").split("\n"):
-        match = ENTRY.match(line)
-        if not match:
-            continue
-        for path, function in TEST_REF.findall(line):
+    for entry in index_entries(INDEX.read_text(encoding="utf-8")):
+        refs, problems = parse_tests_clause(entry)
+        assert not problems, problems
+        for path, function in refs:
             named += 1
-            assert (ROOT / path).is_file(), f"{match.group(1)}: {path} does not exist"
+            assert (ROOT / path).is_file(), f"{entry['id']}: {path} does not exist"
             doc = ID.match(docstrings(path).get(function, ""))
-            assert doc, f"{match.group(1)}: {path} has no function {function} whose docstring starts with an id"
-            assert doc.group(1) == match.group(1), f"{match.group(1)}: {function} is a test of {doc.group(1)}"
+            assert doc, f"{entry['id']}: {path} has no test {function} whose docstring starts with an id"
+            assert doc[1] == entry["id"], f"{entry['id']}: {function} is a test of {doc[1]}"
     assert named, "the index names no test"
+
+
+TEST_CLAUSES = [
+    pytest.param("Tests: `tests/a.py::test_b01_x`.", id="one test, all of the id's"),
+    pytest.param("Tests (3 in 1 file): `tests/a.py::test_b01_x`.", id="one test of three in one file"),
+    pytest.param("Tests (2 in 2 files): `tests/a.py::test_b01_x`, `tests/b.py::test_b01_y`.", id="two of two"),
+    pytest.param(
+        "Tests (9 in 4 files): `tests/a.py::test_b01_x`, `tests/b.py::TestY::test_b01_y`.", id="a class method"
+    ),
+    pytest.param("Tests: none yet.", id="none yet"),
+]
+BAD_TEST_CLAUSES = [
+    pytest.param("Tests: `tests/a.py:test_b01_x`.", id="one colon"),
+    pytest.param("Tests: `tests/a.py`.", id="no test"),
+    pytest.param("Tests: `tests/a.py::`.", id="empty test name"),
+    pytest.param("Tests: `test_b01_x`.", id="no file"),
+    pytest.param("Tests: `src/a.py::test_b01_x`.", id="not a test file"),
+    pytest.param("Tests: `tests/a.txt::test_b01_x`.", id="not a python file"),
+    pytest.param("Tests: `tests/a.py::helper`.", id="not a test function"),
+    pytest.param("Tests: `tests/a.py::test_b01_x[1]`.", id="a parametrized id"),
+    pytest.param("Tests: `tests/a.py::test_b01_x`, `tests/b.py:test_b01_y`.", id="the second one malformed"),
+    pytest.param("Tests: `tests/a.py::test_b01_x`, `tests/b.py::test_b01_y`, `tests/c.py::test_b01_z`.", id="three"),
+    pytest.param("Tests (3 in 1 file): `tests/a.py::test_b01_x`, `tests/a.py::test_b01_y`.", id="one file twice"),
+    pytest.param("Tests: `tests/support/helper.py::test_b01_x`.", id="under tests/support"),
+    pytest.param("Tests: `tests/e2e/support/helper.py::test_b01_x`.", id="under a nested support directory"),
+    pytest.param("Tests (4 in 2 files): none yet.", id="none yet with a count"),
+    pytest.param(
+        "Tests (1 in 2 files): `tests/a.py::test_b01_x`, `tests/b.py::test_b01_y`.", id="fewer tests than files"
+    ),
+    pytest.param(
+        "Tests (5 in 1 file): `tests/a.py::test_b01_x`, `tests/b.py::test_b01_y`.", id="two files named, one counted"
+    ),
+    pytest.param("Tests (2 in 3 files): `tests/a.py::test_b01_x`.", id="more files than tests"),
+    pytest.param("Tests (3 in 2 file): `tests/a.py::test_b01_x`.", id="singular noun for two"),
+    pytest.param("Tests (3 in 1 files): `tests/a.py::test_b01_x`.", id="plural noun for one"),
+]
+
+
+def entry_with_clause(clause: str) -> str:
+    return f"**B01. Retry transient errors.** {clause} {LINK}"
+
+
+@pytest.mark.parametrize("clause", TEST_CLAUSES)
+def test_a_well_formed_tests_clause_has_no_problem(clause):
+    assert index_problems(index_with(entry_with_clause(clause))) == []
+
+
+@pytest.mark.parametrize("clause", BAD_TEST_CLAUSES)
+def test_a_tests_clause_that_is_malformed_or_says_what_is_not_so_of_itself_is_found_out(clause):
+    assert index_problems(index_with(entry_with_clause(clause))) != []
 
 
 def archive_problems(text: str) -> list[str]:
