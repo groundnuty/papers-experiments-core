@@ -196,3 +196,17 @@ def test_r13_after_a_new_scorer_version_the_report_changes_in_that_outcomes_cont
     assert float(after[3]) == 2 * float(before[3])  # the estimate; the interval follows
     assert interval(after[4]) == [2 * end for end in interval(before[4])]
     assert [c for i, c in enumerate(after) if i not in (3, 4)] == [c for i, c in enumerate(before) if i not in (3, 4)]
+
+
+def test_a_run_after_a_new_scorer_is_refused_naming_the_store_and_what_to_do_instead(bumped, clean_environment):
+    """#570: the refusal of a start that differs from the store names the store, says how to start a new one without
+    losing this one's records (move the output directory aside), and that a changed scorer needs no run at all."""
+    copy = bumped["campaign"]
+    with offline():
+        code, errors = cli(clean_environment, "run", str(copy.root))
+    out = copy.root / "out"
+    assert code == 1
+    assert "a campaign never resumes into a different experiment" in errors
+    assert f"the store is {out / 'state.sqlite'}" in errors
+    assert f"mv {out} {out}.1" in errors
+    assert "A change to a scorer or to the analysis needs no run: run check, analyze and report again" in errors
