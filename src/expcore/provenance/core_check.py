@@ -68,4 +68,4 @@ def recorded_core_problem(env: object) -> str | None:
     return None
 
 
-__all__ = ["CoreVersionUnknown", "recorded_core_problem", "require_core"]
+__all__ = ["CoreVersionUnknown", "core_warning", "recorded_core_problem", "require_core"]

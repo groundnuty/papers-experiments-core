@@ -165,3 +165,14 @@ def test_the_command_says_nothing_more_for_a_known_clean_core(tmp_path, capsys, 
     monkeypatch.setattr(core_identity, "current", lambda: clean)
     assert main(["example", str(tmp_path / "fresh")]) == 0
     assert capsys.readouterr().err == ""
+
+
+def test_the_command_does_not_warn_for_a_known_dirty_core(tmp_path, capsys, monkeypatch):
+    """A dirty core of a known commit is the one case `run` refuses that `example` does not name: `run` takes it with
+    `--allow-dirty`, and its own refusal says so."""
+    from expcore.provenance import core_identity
+
+    dirty = _identity(commit="a" * 40, tree="b" * 40, source="checkout", why="uncommitted changes")
+    monkeypatch.setattr(core_identity, "current", lambda: dirty)
+    assert main(["example", str(tmp_path / "fresh")]) == 0
+    assert capsys.readouterr().err == ""
