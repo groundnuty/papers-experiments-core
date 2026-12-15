@@ -30,6 +30,10 @@ from pathlib import Path
 
 import pytest
 
+# The fixtures hold outcomes of the Onedata platform's infrastructure kinds (`cell_unkillable`, for one): the platform
+# registers them when its kinds module is imported, as a study names it in `[study] platforms`. Imported here, so this
+# file validates them when it runs alone, not only after another test imported the platform (#573).
+import expcore_onedata.sandbox.kinds  # noqa: F401  (registers the platform's infrastructure kinds)
 from expcore.records.injections import FAULT_NAMESPACE, injected_targets
 from expcore.records.record import RunRecord, decode, load_record
 from expcore.records.schema import (
