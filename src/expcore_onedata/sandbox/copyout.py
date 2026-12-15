@@ -12,9 +12,9 @@ sure nothing of the agent's runs meanwhile: the sandbox freezes the agent's cont
    root's file system: each entry's type, link count, device and inode, size, depth and name, the records ended by
    NUL, so a name may hold any byte but NUL and '/'. Names are matched as the listing spells them. A file or
    directory the agent locked (its owner's bits cleared, `/work` itself too) gets the owner's read bit back from the
-   helper (O71) when the caller asks (`restore_locked`, for the agent's own trees: its `/work`, and its `/tmp` on the
-   Apptainer backend, whose run directory the agent writes as the driver), so it is listed and copied; an
-   entry the helper cannot read, or a locked file with another link, is listed as kind `x`.
+   helper (O71) when the caller asks (`restore_locked`, for the agent's own trees: its `/work` and its `/tmp`, on both
+   backends), so it is listed and copied; an entry the helper cannot read, or a locked file with another link, is
+   listed as kind `x`.
 2. Each output, with the directories on its way to it, is checked against the listing before anything is copied. A
    symbolic link, a FIFO, socket, device or door, or a directory of another file system, on the way or in it (a
    dangling link too), a regular file with more links than the output holds (a hard link to a file outside it), a
@@ -181,7 +181,7 @@ def _helper(host: HostOps, operation: str, request: Mapping[str, Any], timeout_s
 def list_tree(host: HostOps, root: Path, *, restore_locked: bool = False) -> list[Entry]:
     """List `root` as root, never following a link or leaving its file system. `restore_locked` asks the helper to give
     the owner's read bit back to what the agent locked (`copyhelper.py`, O71): only for the agent's own trees (its
-    `/work`, and its `/tmp` on the Apptainer backend), never the harness's."""
+    `/work` and its `/tmp`, on both backends), never the harness's."""
     request = {"root": str(root), "max_path_bytes": MAX_PATH_BYTES, "restore_locked": restore_locked}
     done = _helper(host, "list", request, LIST_TIMEOUT_S)
     if done.returncode != 0:

@@ -5,6 +5,7 @@ rules (`copyout`) and recorded in `fetched.jsonl`."""
 import hashlib
 import json
 import os
+import stat
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -163,13 +164,19 @@ def unlocked_afterwards(tmp_path):
     yield from locked_afterwards(lambda: tmp_path)
 
 
-def _agent_locks(box, where: str, what: str) -> None:
+def _agent_locks(box, where: str, what: str) -> Path:
     """What the agent, which owns everything under `tmp/` and `work/`, can do: leave the file `notes/result.json`
-    with every bit cleared (`what` = "file"), or its directory `notes` cleared (`what` = "directory")."""
+    with every bit cleared (`what` = "file"), or its directory `notes` cleared (`what` = "directory"), or the file
+    cleared with a second name `notes/other.json` (`what` = "linked": a mode belongs to the inode, which the other name
+    holds too). Returns the file."""
     notes = box.dir / where / "notes"
     notes.mkdir(parents=True)
-    (notes / "result.json").write_bytes(CONTENT)
-    lock(notes / "result.json" if what == "file" else notes)
+    result = notes / "result.json"
+    result.write_bytes(CONTENT)
+    if what == "linked":
+        os.link(result, notes / "other.json")
+    lock(notes if what == "directory" else result)
+    return result
 
 
 @needs_unprivileged
@@ -218,6 +225,29 @@ def test_a_locked_file_whose_bits_cannot_be_given_back_is_refused_and_nothing_is
         assert box.fetch(f"/{where}/notes/result.json", base) is None
         assert outcome(base) == f"refused:{copyout.UNREADABLE}"
         assert not (base / where).exists()
+        assert box.keep_evidence is False
+    finally:
+        box.stop()
+
+
+@needs_unprivileged
+@pytest.mark.parametrize("where", ["tmp", "work"])
+def test_a_locked_file_with_another_link_is_refused_as_unreadable_from_tmp_as_from_work_and_stays_locked(
+    node, tmp_path, unlocked_afterwards, where
+):
+    """A mode belongs to the inode, which another name may hold outside the tree, so the helper never gives the read
+    bit of a file with another link back (`copyhelper.readable`): the file the agent locked is refused as an entry that
+    cannot be read, never as a link out of the output, nothing is copied, and the file is left as the agent made it.
+    Both trees are the agent's, so /tmp is judged as /work is."""
+    box = start(node, make_settings(tmp_path))
+    try:
+        box.collect(tmp_path / "evidence")
+        locked = _agent_locks(box, where, "linked")
+        base = tmp_path / "fetched"
+        assert box.fetch(f"/{where}/notes/result.json", base) is None
+        assert outcome(base) == f"refused:{copyout.UNREADABLE}"
+        assert not (base / where).exists()
+        assert stat.S_IMODE(locked.stat().st_mode) == 0
         assert box.keep_evidence is False
     finally:
         box.stop()

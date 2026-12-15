@@ -1311,10 +1311,10 @@ class ApptainerSandbox:
     ) -> bool:
         """`fetch`'s copy of one file: /tmp and /work are both the agent's own trees, written as the driver's uid, so
         each is copied as the collection copies /work (`restore_locked`: the owner's read bit given back to what the
-        agent locked, as Docker's helper, which runs as root, reads it). /tmp is the run's `tmp/` on the host; /work
-        out of the image through the collection's own execs of it (`collect.Collection.image_host`), into its staging
-        directory, then placed at `dst` as a file created anew (`fetch.place`), never moved over what another put
-        there."""
+        agent locked, as Docker's helper, which runs as root, reads it; Docker asks for it under both too). /tmp is
+        the run's `tmp/` on the host; /work out of the image through the collection's own execs of it
+        (`collect.Collection.image_host`), into its staging directory, then placed at `dst` as a file created anew
+        (`fetch.place`), never moved over what another put there."""
         if place == FETCH.TMP:
             cap = self.s.limits.tmp_bytes
             return FETCH.copy_one(

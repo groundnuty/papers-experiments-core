@@ -9,6 +9,7 @@ it, as this user, pinning the process as it does as root.
 import hashlib
 import json
 import os
+import stat
 import sys
 import threading
 from concurrent.futures import ThreadPoolExecutor
@@ -16,7 +17,7 @@ from pathlib import Path
 
 import pytest
 from concurrent_collections import WAIT_S, Parked, decide_together
-from locked_work import needs_unprivileged
+from locked_work import as_root, lock, locked_afterwards, needs_unprivileged
 from sandbox_support import TOKEN, after_first, around_run, fail_copies, is_copy, is_listing, make_spec, start_options
 
 from expcore.errors import InfraError
@@ -261,6 +262,78 @@ def test_what_cannot_be_copied_safely_is_none_and_recorded_with_why_and_nothing_
         assert outcome(base) == f"refused:{what}"
         assert sorted(p.name for p in base.iterdir()) == [FETCH.RECORD]  # nothing copied, no directory made
         assert SECRET not in (base / FETCH.RECORD).read_text(encoding="utf-8")
+        assert sbx.keep_evidence is False
+    finally:
+        sbx.stop()
+
+
+@pytest.fixture
+def unlocked_afterwards(tmp_path):
+    yield from locked_afterwards(lambda: tmp_path)
+
+
+def _agent_locks(tmp: Path, what: str) -> Path:
+    """What the agent, which owns everything under its /tmp, can do: leave the file `notes/result.json` with every bit
+    cleared (`what` = "file"), or its directory `notes` cleared (`what` = "directory"), or the file cleared with a
+    second name `notes/other.json` (`what` = "linked": a mode belongs to the inode, which the other name holds too).
+    Returns the file."""
+    notes = tmp / "notes"
+    notes.mkdir()
+    result = notes / "result.json"
+    result.write_bytes(CONTENT)
+    if what == "linked":
+        os.link(result, notes / "other.json")
+    lock(notes if what == "directory" else result)
+    return result
+
+
+@needs_unprivileged
+@pytest.mark.parametrize("what", ["file", "directory"])
+def test_a_file_the_agent_locked_under_tmp_is_copied_as_the_agent_s_own_tree(
+    world, proc, tmp_path, unlocked_afterwards, what
+):
+    """/tmp is the agent's tree as /work is: a file or directory it locked (its owner's bits cleared) is asked to be
+    restored (`restore_locked`), so a helper that owns it gives the read bit back and the file is copied. (Docker's
+    helper is root and reads it whatever the mode; this one runs as the test's own uid, which can read it only once
+    restored, so the request is what the copy shows.)"""
+    sbx = collected(world)
+    try:
+        _agent_locks(agent_tmp(world, sbx, proc), what)
+        base = tmp_path / "fetched"
+        got = sbx.fetch("/tmp/notes/result.json", base)
+        assert got == base / "tmp" / "notes" / "result.json"
+        assert got.read_bytes() == CONTENT
+        assert records(base) == [
+            {
+                "path": "/tmp/notes/result.json",
+                "outcome": "copied",
+                "bytes": len(CONTENT),
+                "sha256": hashlib.sha256(CONTENT).hexdigest(),
+            }
+        ]
+    finally:
+        sbx.stop()
+
+
+@needs_unprivileged
+def test_a_locked_file_with_another_link_under_tmp_is_refused_as_unreadable_as_under_work_and_stays_locked(
+    world, proc, tmp_path, monkeypatch, unlocked_afterwards
+):
+    """The helper, as root on Docker, reads a locked file whatever the mode; but a mode belongs to the inode, which
+    another name may hold outside the tree, so a file the agent locked that has another link is listed as unreadable
+    wherever the request restores (`copyhelper.readable`), root included. /tmp is asked to restore as /work is, so it
+    is refused as an entry that cannot be read, as on Apptainer and as under /work, never as a link out of the output;
+    nothing is copied and the file is left as the agent made it."""
+    sbx = collected(world)
+    try:
+        locked = _agent_locks(agent_tmp(world, sbx, proc), "linked")
+        source = copyout._helper_source()
+        monkeypatch.setattr(copyout, "_helper_source", lambda: as_root(source))
+        base = tmp_path / "fetched"
+        assert sbx.fetch("/tmp/notes/result.json", base) is None
+        assert outcome(base) == f"refused:{copyout.UNREADABLE}"
+        assert sorted(p.name for p in base.iterdir()) == [FETCH.RECORD]  # nothing copied, no directory made
+        assert stat.S_IMODE(locked.stat().st_mode) == 0
         assert sbx.keep_evidence is False
     finally:
         sbx.stop()

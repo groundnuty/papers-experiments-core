@@ -1852,7 +1852,10 @@ class DockerSandbox:
         """`fetch`'s copy of one file, with the agent's container frozen by the fetch itself (`_fetch_frozen`). /tmp is
         the container's own tmpfs, which the host reaches only through a process of the container: the copy helper, as
         root, pins the init the frozen container's inspection names and reaches `tmp` from its root
-        (`fetch.BehindRoot`), so the copy reads the agent's /tmp or fails."""
+        (`fetch.BehindRoot`), so the copy reads the agent's /tmp or fails. /tmp and /work are both the agent's own
+        trees, so each is listed with `restore_locked` (as the collection lists /work): as root the helper changes no
+        mode, but a file the agent locked that has another link is refused as unreadable under both, never as a link
+        out of the output."""
         with self._fetch_frozen(place) as state:
             if place == FETCH.WORK:
                 return FETCH.copy_one(
@@ -1861,7 +1864,10 @@ class DockerSandbox:
                 )  # fmt: skip
             host = FETCH.BehindRoot(self.host, state["pid"], state["id"])
             root = FETCH.PROC / str(state["pid"]) / "root" / FETCH.TMP
-            return FETCH.copy_one(host, root, rel, dst, accepted=accepted, made=made, max_bytes=self.s.limits.tmp_bytes)
+            return FETCH.copy_one(
+                host, root, rel, dst, accepted=accepted, made=made,
+                max_bytes=self.s.limits.tmp_bytes, restore_locked=True,
+            )  # fmt: skip
 
     @contextlib.contextmanager
     def _fetch_frozen(self, place: str) -> Iterator[dict[str, Any] | None]:

@@ -11,8 +11,8 @@ NUL, as `find -printf '%y %n %D:%i %s %d %f\\0'` writes it; it does not descend 
 nor into one whose path from the root is already longer than `max_path_bytes` (everything below it would be refused).
 An entry the agent locked (it owns everything under `/work` and can clear the owner's bits of a file or directory) is
 not left to fail the run's collection, when the request sets `restore_locked` (only a copy of the agent's own trees
-does, its `/work` and, on the Apptainer backend, its `/tmp`: the copy of a file of the harness's own never restores
-anything). Where the helper's own uid owns a file or directory that lacks the owner's read bit (a directory also its
+does, its `/work` and its `/tmp`, on both backends: the copy of a file of the harness's own never restores anything).
+Where the helper's own uid owns a file or directory that lacks the owner's read bit (a directory also its
 search bit) it gives that bit back, nothing else, through a descriptor of the entry opened without following a link and
 checked against what was listed, on the listed file system only, and never to a file with another link (a mode belongs
 to the inode, which another name may hold outside the listed tree): such a locked file is listed as kind `x` on every
