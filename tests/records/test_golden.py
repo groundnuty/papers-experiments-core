@@ -16,8 +16,8 @@ variable named GOLDEN_API_KEY set to an invented key, and writing `record.dumps(
 from pathlib import Path
 
 # The record fixtures hold outcomes of the Onedata platform's infrastructure kinds (`cell_unkillable`, for one), which
-# the platform registers when its kinds module is imported, as a study names it in `[study] platforms`. Imported here, so
-# this file passes when it runs alone, not only after another test imported the platform (#573).
+# the platform registers when its kinds module is imported, as a study names it in `[study] platforms`. Imported
+# here, so this file passes when it runs alone, not only after another test imported the platform (#573).
 import expcore_onedata.sandbox.kinds  # noqa: F401  (registers the platform's infrastructure kinds)
 from expcore.records.record import RunRecord, decode, load_record
 from expcore.records.schema import SCHEMAS, first_turn_rule

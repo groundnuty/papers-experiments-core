@@ -14,8 +14,8 @@ from record_support import CODE
 from replay_scenarios import SCENARIOS
 
 # The record fixtures hold outcomes of the Onedata platform's infrastructure kinds (`cell_unkillable`, for one), which
-# the platform registers when its kinds module is imported, as a study names it in `[study] platforms`. Imported here, so
-# this file passes when it runs alone, not only after another test imported the platform (#573).
+# the platform registers when its kinds module is imported, as a study names it in `[study] platforms`. Imported
+# here, so this file passes when it runs alone, not only after another test imported the platform (#573).
 import expcore_onedata.sandbox.kinds  # noqa: F401  (registers the platform's infrastructure kinds)
 from expcore.records.record import RunRecord, decode
 from expcore.records.schema import CURRENT
