@@ -151,7 +151,7 @@ def test_o72_a_stop_that_ends_after_the_metadata_was_read_is_found_by_reading_it
     def read_again():
         """The wait's own read: the stop is let go only after the first one, so the wait must read again to see it."""
         reads.append(1)
-        found = ended_deadline(sbx)
+        found = ended_deadline(sbx)()
         if len(reads) == 1:
             assert "stopped" not in [s["step"] for s in found["steps"]]
             release.set()
