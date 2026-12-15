@@ -482,9 +482,7 @@ def _run_campaign(
     except FingerprintMismatch as refused:
         recorded = read_fingerprint(out / STATE_FILE)
         hint = _counted_key_locations(study, recorded) + earlier_core_hint(recorded, refused.differences)
-        if not hint:
-            raise
-        raise FingerprintMismatch(refused.differences, hint=hint) from None
+        raise FingerprintMismatch(refused.differences, hint=hint + new_store_hint(out)) from None
 
 
 def _build(
@@ -555,6 +553,16 @@ def _say_lost(counted: Mapping[str, Any] | None) -> None:
         f"run: the store lacked spend that the spend journals hold ({counted['journals']} journal(s)): "
         f"{counted['attempts']} attempt(s), and top-ups and probe sends of {charges}; counted as lost_in_kill",
         file=sys.stderr,
+    )
+
+
+def new_store_hint(out: Path) -> str:
+    """What a refused start says about the store (#570): where it is, how to start a new one without losing what this
+    one holds, and that a changed scorer or analysis needs no run at all."""
+    return (
+        f" (the store is {out / STATE_FILE}. To start a new store, move {out} aside, which keeps its records and "
+        f"results, for instance mv {out} {out}.1, and run again. A change to a scorer or to the analysis needs no "
+        f"run: run check, analyze and report again)"
     )
 
 
