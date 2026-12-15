@@ -57,6 +57,7 @@ from expcore.config.loading import ConfigError
 from expcore.package.build import build_package, default_hashes, private_hashes, verify_package
 from expcore.package.spec import PackageError
 from expcore.provenance.codestamp import CodeVersionUnknown
+from expcore.provenance.core_check import core_warning
 from expcore.provenance.redact import QuietParser, Redactor, stopped
 from expcore.provenance.redact import failure as shown_failure
 from expcore.replay.check import EXIT_OK, EXIT_REFUSED, EXIT_USAGE, BatchNotVerified, outcome_lines
@@ -419,6 +420,9 @@ def _example(args: argparse.Namespace) -> int:
         f"wrote the example study ({len(written)} files) to {args.dest}; "
         f"commit it, then run it: python -m expcore run {args.dest}"
     )
+    warning = core_warning()
+    if warning:
+        print(f"warning: {warning}", file=sys.stderr)
     return EXIT_OK
 
 
