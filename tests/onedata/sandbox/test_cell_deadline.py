@@ -7,6 +7,8 @@ condition may declare.
 A real process in uninterruptible sleep cannot be made in a test: the escalation is driven here by a fake process
 tracker, and through the sandbox by the fake host's processes that ignore every signal (`FakeHost.unkillable`)."""
 
+import logging
+
 import pytest
 from deadline_support import (
     CELL_S,
@@ -24,6 +26,7 @@ from sandbox_support import add_sandbox, make_spec, start_options
 from expcore.config.loading import ConfigError
 from expcore.errors import InfraError, untreatable_kinds
 from expcore_onedata.config import load_platform
+from expcore_onedata.sandbox import cells as cells_module
 from expcore_onedata.sandbox import deadline, kinds
 from expcore_onedata.sandbox.codetool import CodeExecutionProvider
 from expcore_onedata.sandbox.containers import SIDECAR_ABORT, sidecar_abort_args
@@ -234,6 +237,29 @@ def test_o34_without_a_mount_a_cell_that_outlives_its_kill_stops_the_sandbox(wor
         assert record["steps"][2]["ok"] is None  # no abort was possible
         assert stopped_step(record)["ok"] is True
         assert others == []
+    finally:
+        world.host.unkillable.clear()
+        sandbox.stop()
+
+
+def test_o34_a_stop_that_raises_is_logged_and_still_ends_the_deadline_with_its_stopped_step(world, caplog):
+    """O34: the stop a deadline ordered runs in the timer's thread, where nothing else would report an exception from
+    it: it is logged, and the deadline's last step is still written, not ok, with the error's class."""
+    sandbox = DockerSandbox.start(world.host, world.s, make_spec(world, "isolated"), **start_options(world))
+    try:
+        cell_processes(world, sandbox, wedged=True)
+
+        def raising() -> dict:
+            raise ValueError("the stop failed in a way it never does")
+
+        sandbox._cells._stop = raising
+        with caplog.at_level(logging.ERROR, logger=cells_module.log.name):
+            result, _ = run_to_the_cap(sandbox, world)
+            record = result.kill["deadline"]
+            step = stopped_step(record)
+        assert (step["ok"], step["error"]) == (False, "the stop raised ValueError")
+        assert "the sandbox's stop at a cell's deadline raised: ValueError" in caplog.text
+        assert "the stop failed in a way it never does" not in caplog.text  # the class, never the text it was given
     finally:
         world.host.unkillable.clear()
         sandbox.stop()

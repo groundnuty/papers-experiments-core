@@ -1799,6 +1799,7 @@ class DockerSandbox:
         settled first (`settle_deadline`), so none fires while the agent is frozen and its outputs are copied."""
         with self._fetch_lock:  # after a fetch under way; the cells' generation noted before the quiesce
             self._collected, self._collections, generation = False, self._collections + 1, self._exec_generation
+        collected = False  # set once the copy succeeded; the end of the collection (`_fetchable_after`) is one step
         try:
             self.settle_deadline()
             self._refuse_if_ended(unless=(DL.MOUNT_ABORTED,))
@@ -1808,20 +1809,24 @@ class DockerSandbox:
                     log.error("processes left before collection: %s", state)
                     raise SandboxError("the agent's processes could not be shown stopped before collection")
                 result = self._collect(Path(dest_dir), outputs)
-                self._fetchable_after(generation)
+                collected = True
                 return result
             except BaseException:
                 self.keep_evidence = True
                 raise
         finally:
-            with self._fetch_lock:
-                self._collections -= 1
+            self._fetchable_after(generation, collected)
 
-    def _fetchable_after(self, generation: int) -> None:
-        """A collection that ended makes the run fetchable only when no cell began or ended since the cells' generation
-        it noted before its quiesce, none runs, and no other collection runs (`fetch.py`)."""
+    def _fetchable_after(self, generation: int, collected: bool) -> None:
+        """A collection ends, however it ends: it is counted out and the run's fetchability decided in one critical
+        section, so that of two collections that end together the later one sees the earlier one gone. The last one to
+        end decides (`fetch.py`): the run is fetchable only when that one collected, no cell began or ended since the
+        cells' generation it noted before its quiesce, none runs, and no other collection runs."""
         with self._fetch_lock:
-            self._collected = generation == self._exec_generation and not self._execs and self._collections == 1
+            self._collections -= 1
+            self._collected = (
+                collected and generation == self._exec_generation and not self._execs and self._collections == 0
+            )
 
     def fetch(self, path: str, base: str | Path) -> Path | None:
         """One file the agent left under /tmp, or under /work outside /work/output, copied to `base` after the
@@ -1847,7 +1852,10 @@ class DockerSandbox:
         """`fetch`'s copy of one file, with the agent's container frozen by the fetch itself (`_fetch_frozen`). /tmp is
         the container's own tmpfs, which the host reaches only through a process of the container: the copy helper, as
         root, pins the init the frozen container's inspection names and reaches `tmp` from its root
-        (`fetch.BehindRoot`), so the copy reads the agent's /tmp or fails."""
+        (`fetch.BehindRoot`), so the copy reads the agent's /tmp or fails. /tmp and /work are both the agent's own
+        trees, so each is listed with `restore_locked` (as the collection lists /work): as root the helper changes no
+        mode, but a file the agent locked that has another link is refused as unreadable under both, never as a link
+        out of the output."""
         with self._fetch_frozen(place) as state:
             if place == FETCH.WORK:
                 return FETCH.copy_one(
@@ -1856,7 +1864,10 @@ class DockerSandbox:
                 )  # fmt: skip
             host = FETCH.BehindRoot(self.host, state["pid"], state["id"])
             root = FETCH.PROC / str(state["pid"]) / "root" / FETCH.TMP
-            return FETCH.copy_one(host, root, rel, dst, accepted=accepted, made=made, max_bytes=self.s.limits.tmp_bytes)
+            return FETCH.copy_one(
+                host, root, rel, dst, accepted=accepted, made=made,
+                max_bytes=self.s.limits.tmp_bytes, restore_locked=True,
+            )  # fmt: skip
 
     @contextlib.contextmanager
     def _fetch_frozen(self, place: str) -> Iterator[dict[str, Any] | None]:
