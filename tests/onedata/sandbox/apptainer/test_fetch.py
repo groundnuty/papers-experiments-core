@@ -6,17 +6,19 @@ import hashlib
 import json
 import os
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
 from apptainer_support import LIMITS, TOKEN, make_settings, make_spec, start
+from concurrent_collections import WAIT_S, Parked, decide_together
 from fake_node import FakeNode
 from sandbox_support import after_first, is_listing
 
 from expcore.errors import InfraError
 from expcore_onedata.sandbox import copyout
 from expcore_onedata.sandbox import fetch as FETCH
-from expcore_onedata.sandbox.api import FileFetch
+from expcore_onedata.sandbox.api import FileFetch, SandboxError
 from expcore_onedata.sandbox.apptainer import workdisk
 from expcore_onedata.sandbox.hostops import CmdResult
 
@@ -291,24 +293,82 @@ def test_a_cell_that_runs_after_the_quiesce_and_ends_before_the_collection_voids
 
 
 def test_a_collection_that_ends_while_another_runs_leaves_a_fetch_refused_until_the_last_ends(node, tmp_path):
+    """Two collections at once: the one that ends first never makes the run fetchable while the other still runs;
+    the last one to end does. The slow one runs on its own thread, held after its copy, while the quick one begins and
+    ends on this one."""
     box = start(node, make_settings(tmp_path))
     try:
         (box.dir / "tmp" / "result.json").write_bytes(CONTENT)
-        copy_out = box.collection.run
-        seen: list[object] = []
+        park = Parked(1)
+        box.collection.run = park.around(box.collection.run)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            try:
+                slow = pool.submit(box.collect, tmp_path / "slow-evidence")
+                park.wait_for(0)
+                box.collect(tmp_path / "quick-evidence")  # begins and ends while the slow one runs
+                assert box.fetch("/tmp/result.json", tmp_path / "during") is None
+                assert outcome(tmp_path / "during") == f"refused:{FETCH.NOT_COLLECTED}"
+            finally:
+                park.release()
+            slow.result(timeout=WAIT_S)
+        base = tmp_path / "fetched"
+        assert box.fetch("/tmp/result.json", base) == base / "tmp" / "result.json"
+    finally:
+        box.stop()
 
-        def overlapped(dest, outputs):
-            result = copy_out(dest, outputs)
-            if not seen:
-                seen.append("outer")
-                box.collect(tmp_path / "inner-evidence")  # begins and ends while this one runs
-                seen.append(box.fetch("/tmp/result.json", tmp_path / "during"))
-            return result
 
-        box.collection.run = overlapped
-        box.collect(tmp_path / "evidence")
-        assert seen == ["outer", None]
-        assert outcome(tmp_path / "during") == f"refused:{FETCH.NOT_COLLECTED}"
+def test_two_collections_that_decide_before_either_ends_its_count_leave_the_run_fetchable(node, tmp_path):
+    """The last of two collections to end makes the run fetchable however they interleave. Here both have copied and
+    both end at once, and each takes its decision on the run while the other is still counted: a decision made apart
+    from the count of collections under way leaves both seeing two, and nothing fetchable, though the last one to end
+    is the one that decides (`fetch.py`)."""
+    box = start(node, make_settings(tmp_path))
+    try:
+        (box.dir / "tmp" / "result.json").write_bytes(CONTENT)
+        park = Parked(2)
+        box.collection.run = park.around(box.collection.run)
+        gate = decide_together(box)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            try:
+                first = pool.submit(box.collect, tmp_path / "first-evidence")
+                park.wait_for(0)
+                second = pool.submit(box.collect, tmp_path / "second-evidence")
+                park.wait_for(1)
+            finally:
+                park.release()  # both go on to end
+            try:
+                first.result(timeout=WAIT_S)
+                second.result(timeout=WAIT_S)
+            finally:
+                gate.abort()
+        base = tmp_path / "fetched"
+        assert box.fetch("/tmp/result.json", base) == base / "tmp" / "result.json"
+    finally:
+        box.stop()
+
+
+def test_a_collection_that_fails_last_leaves_a_fetch_refused_and_the_count_of_collections_right(node, tmp_path):
+    """A collection that ends by failing, last, leaves the run unfetchable even though the other, which ended while it
+    ran, succeeded; each collection is counted out once, whatever way it ends, so a collection alone afterwards makes
+    the run fetchable again."""
+    box = start(node, make_settings(tmp_path))
+    try:
+        (box.dir / "tmp" / "result.json").write_bytes(CONTENT)
+        park = Parked(1, then_raise=SandboxError("the copy failed"))
+        box.collection.run = park.around(box.collection.run)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            try:
+                failing = pool.submit(box.collect, tmp_path / "failing-evidence")
+                park.wait_for(0)
+                box.collect(tmp_path / "quick-evidence")
+            finally:
+                park.release()
+            with pytest.raises(SandboxError, match="the copy failed"):
+                failing.result(timeout=WAIT_S)
+        assert box._collections == 0
+        assert box.fetch("/tmp/result.json", tmp_path / "after-failure") is None
+        assert outcome(tmp_path / "after-failure") == f"refused:{FETCH.NOT_COLLECTED}"
+        box.collect(tmp_path / "alone-evidence")
         base = tmp_path / "fetched"
         assert box.fetch("/tmp/result.json", base) == base / "tmp" / "result.json"
     finally:

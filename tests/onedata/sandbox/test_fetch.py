@@ -11,9 +11,11 @@ import json
 import os
 import sys
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
+from concurrent_collections import WAIT_S, Parked, decide_together
 from locked_work import needs_unprivileged
 from sandbox_support import TOKEN, after_first, around_run, fail_copies, is_copy, is_listing, make_spec, start_options
 
@@ -702,25 +704,81 @@ def test_a_cell_that_runs_after_the_quiesce_and_ends_before_the_collection_voids
 
 def test_a_collection_that_ends_while_another_runs_leaves_a_fetch_refused_until_the_last_ends(world, proc, tmp_path):
     """Two collections at once: the one that ends first never makes the run fetchable while the other still runs;
-    the last one to end does."""
+    the last one to end does. The slow one runs on its own thread, held after its copy, while the quick one begins and
+    ends on this one."""
     sbx = start(world)
     try:
         (agent_tmp(world, sbx, proc) / "result.json").write_bytes(CONTENT)
-        copy_out = sbx._collect
-        seen: list[object] = []
+        park = Parked(1)
+        sbx._collect = park.around(sbx._collect)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            try:
+                slow = pool.submit(sbx.collect, tmp_path / "slow-evidence", ["output"])
+                park.wait_for(0)
+                sbx.collect(tmp_path / "quick-evidence", outputs=["output"])  # begins and ends while the slow one runs
+                assert sbx.fetch("/tmp/result.json", tmp_path / "during") is None
+                assert outcome(tmp_path / "during") == f"refused:{FETCH.NOT_COLLECTED}"
+            finally:
+                park.release()
+            slow.result(timeout=WAIT_S)
+        base = tmp_path / "fetched"
+        assert sbx.fetch("/tmp/result.json", base) == base / "tmp" / "result.json"
+    finally:
+        sbx.stop()
 
-        def overlapped(dest, outputs):
-            result = copy_out(dest, outputs)
-            if not seen:
-                seen.append("outer")
-                sbx.collect(tmp_path / "inner-evidence", outputs=["output"])  # begins and ends while this one runs
-                seen.append(sbx.fetch("/tmp/result.json", tmp_path / "during"))
-            return result
 
-        sbx._collect = overlapped
-        sbx.collect(tmp_path / "evidence", outputs=["output"])
-        assert seen == ["outer", None]
-        assert outcome(tmp_path / "during") == f"refused:{FETCH.NOT_COLLECTED}"
+def test_two_collections_that_decide_before_either_ends_its_count_leave_the_run_fetchable(world, proc, tmp_path):
+    """The last of two collections to end makes the run fetchable however they interleave. Here both have copied and
+    both end at once, and each takes its decision on the run while the other is still counted: a decision made apart
+    from the count of collections under way leaves both seeing two, and nothing fetchable, though the last one to end
+    is the one that decides (`fetch.py`)."""
+    sbx = start(world)
+    try:
+        (agent_tmp(world, sbx, proc) / "result.json").write_bytes(CONTENT)
+        park = Parked(2)
+        sbx._collect = park.around(sbx._collect)
+        gate = decide_together(sbx)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            try:
+                first = pool.submit(sbx.collect, tmp_path / "first-evidence", ["output"])
+                park.wait_for(0)
+                second = pool.submit(sbx.collect, tmp_path / "second-evidence", ["output"])
+                park.wait_for(1)
+            finally:
+                park.release()  # both go on to end
+            try:
+                first.result(timeout=WAIT_S)
+                second.result(timeout=WAIT_S)
+            finally:
+                gate.abort()
+        base = tmp_path / "fetched"
+        assert sbx.fetch("/tmp/result.json", base) == base / "tmp" / "result.json"
+    finally:
+        sbx.stop()
+
+
+def test_a_collection_that_fails_last_leaves_a_fetch_refused_and_the_count_of_collections_right(world, proc, tmp_path):
+    """A collection that ends by failing, last, leaves the run unfetchable even though the other, which ended while it
+    ran, succeeded; each collection is counted out once, whatever way it ends, so a collection alone afterwards makes
+    the run fetchable again."""
+    sbx = start(world)
+    try:
+        (agent_tmp(world, sbx, proc) / "result.json").write_bytes(CONTENT)
+        park = Parked(1, then_raise=SandboxError("the copy failed"))
+        sbx._collect = park.around(sbx._collect)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            try:
+                failing = pool.submit(sbx.collect, tmp_path / "failing-evidence", ["output"])
+                park.wait_for(0)
+                sbx.collect(tmp_path / "quick-evidence", outputs=["output"])
+            finally:
+                park.release()
+            with pytest.raises(SandboxError, match="the copy failed"):
+                failing.result(timeout=WAIT_S)
+        assert sbx._collections == 0
+        assert sbx.fetch("/tmp/result.json", tmp_path / "after-failure") is None
+        assert outcome(tmp_path / "after-failure") == f"refused:{FETCH.NOT_COLLECTED}"
+        sbx.collect(tmp_path / "alone-evidence", outputs=["output"])
         base = tmp_path / "fetched"
         assert sbx.fetch("/tmp/result.json", base) == base / "tmp" / "result.json"
     finally:
