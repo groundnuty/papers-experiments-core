@@ -59,7 +59,7 @@ hash is in the campaign fingerprint, so a campaign resumed under another declara
 
 Everything is validated when it is loaded, with messages that name the file and the key: the models of the plan are in
 the model table, the `[scheduler]` health and identity kinds are kinds known once the platforms are imported, and the
-cluster each preregistered contrast names is an attribute of every task. Nothing is run.
+cluster each preregistered contrast and one-arm estimate names is an attribute of every task. Nothing is run.
 """
 
 import hashlib
@@ -109,7 +109,7 @@ _GLOB = frozenset("*?[]")
 
 @dataclass(frozen=True)
 class Task:
-    """One task of the study: its id and the text attributes a contrast clusters by."""
+    """One task of the study: its id and the text attributes a contrast or a one-arm estimate clusters by."""
 
     id: str
     attributes: Mapping[str, str]
@@ -358,12 +358,15 @@ def _pattern_problem(pattern: str) -> str | None:
 
 
 def _check_clusters(study: str, tasks: Mapping[str, Task], loaded: Preregistration) -> None:
-    """Every contrast clusters by an attribute; a task without it would silently leave the contrast."""
-    for contrast in loaded.contrasts.values():
-        absent = [t.id for t in tasks.values() if contrast.cluster not in t.attributes]
+    """Every contrast and every one-arm estimate clusters by an attribute; a task without it would silently leave the
+    contrast, or stop the analysis after the whole campaign ran (#580)."""
+    units = [("contrast", c.name, c.cluster) for c in loaded.contrasts.values()]
+    units += [("descriptive", d.name, d.cluster) for d in loaded.descriptives.values()]
+    for kind, name, cluster in units:
+        absent = [t.id for t in tasks.values() if cluster not in t.attributes]
         if absent:
             raise ConfigError(
-                f"{loaded.source}: contrast {contrast.name!r} clusters by {contrast.cluster!r}, which task "
+                f"{loaded.source}: {kind} {name!r} clusters by {cluster!r}, which task "
                 f"{absent[0]!r} of {study} does not have as an attribute"
             )
 
@@ -454,7 +457,8 @@ def check_study(study: StudyConfig) -> None:
       target (C34), a kind unknown to the config is refused, and so is a schema whose conditions were edited after it
       was built, whose lookup of a run's condition and digest then no longer match them;
     - the `[scheduler]` health and identity kinds are known, every model of the campaign is in the model table, each
-      contrast's cluster is an attribute of every task, a campaign that shards by model and has a budget shares it;
+      contrast's and one-arm estimate's cluster is an attribute of every task, a campaign that shards by model and
+      has a budget shares it;
     - the plan expands: no list is empty or repeats, a seed is an integer, and a task a condition names is a task of
       the plan, so a cut of the tasks that leaves a condition naming one it dropped is refused here and not at the
       first run (every refusal is a ConfigError, the plan's own named for campaign.toml);
