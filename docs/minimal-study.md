@@ -45,7 +45,7 @@ The table lists the two functions the plugin file defines, the fifteen fields of
 | `data_path_factor` (`StudyPlugin.data_path_factor`) | Optional. Conditional: must equal `[study] data_path_factor` (default `data_path`) at the start of `run`; if the study key names another factor and the plugin passes nothing, `run` refuses, naming both. | `None`, read as `data_path` | Which factor the platform reads a run's data path by. |
 | `instruments` (not a `StudyPlugin` field) | Optional. | none | The executor's own: it builds `Instrument`s (attribute `namespace`, `start(identity)`, `finish() -> dict`) and runs them around `record_run` with `expcore.records.instruments.start_instruments` and `finish_instruments`. A scorer reads a snapshot at `record.instruments[namespace]`. Without the instruments, the example's `served` outcome is `null` in every score. |
 | `declare_secrets` (not a `StudyPlugin` field) | Optional. | none | A method of the request the executor receives: `RunRequest.declare_secrets(secrets=(), secret_env=(), environ=None)`, called first in the executor, before instruments start. Nothing breaks without it, but only a call lets the diagnostic of a failed instrument start appear in the export and the report; without one it is withheld. |
-| `health_kind` (not a `StudyPlugin` field) | Optional. | `"sandbox"` (`SchedulerConfig.health_kind`) | A `[scheduler]` key of `campaign.toml`: the infrastructure kind a failed health check is charged as. Must be a known kind and not the declared treatment of any condition (`SchedulerConfig.check_kinds`). The core's kinds are `expcore.errors.CORE_KINDS`: `endpoint`, `key_rejected`, `sandbox`, `knowledge`, `unattributed_kill`, `ceiling`, `tool_plane_integrity`, `budget_hold` and `post_check_unverified`; the last three are never treatable (`CORE_UNTREATABLE`). A module listed in `[study] platforms` registers more, and `[study.kinds.<kind>]` declares a study's own. |
+| `health_kind` (not a `StudyPlugin` field) | Optional. | `"sandbox"` (`SchedulerConfig.health_kind`) | A `[scheduler]` key of `campaign.toml`: the infrastructure kind a failed health check is charged as. Must be a known kind and not the declared treatment of any condition: the load refuses it, naming `campaign.toml`, the key and the condition (`SchedulerConfig.check_kinds` holds the same rule for a campaign built in code). The core's kinds are `expcore.errors.CORE_KINDS`: `endpoint`, `key_rejected`, `sandbox`, `knowledge`, `unattributed_kill`, `ceiling`, `tool_plane_integrity`, `budget_hold` and `post_check_unverified`; the last three are never treatable (`CORE_UNTREATABLE`). A module listed in `[study] platforms` registers more, and `[study.kinds.<kind>]` declares a study's own. |
 | `identity_kind` (not a `StudyPlugin` field) | Optional. | `"endpoint"` (`SchedulerConfig.identity_kind`) | A `[scheduler]` key: the kind of a run whose endpoint changed its served model identity. Same rules as `health_kind`. |
 
 Every Python file of the study directory that runs at import or inside `build` must be a module of the plugin's package (imported relatively) and be covered by `[study] code` (`check_plugin_modules`). Removing `plugin.py` from `[study] code` is refused.
@@ -75,7 +75,7 @@ Each file is looked for in the study directory (`CONFIG_FILES` in `expcore.study
 | `plugin.py` (any name) | Required: `[study] plugin` names it. | |
 | `README.md`, `prompt.txt`, `.gitignore` | Not read by the core. | The example plugin reads `prompt.txt`; the core does not. |
 
-Unknown keys are refused in every table below, with the known keys listed (`Section.reject_unknown`). The exceptions are the keys of the `[identity]` table of `study.toml` (an unknown key is ignored), the keys of a `[tasks.<id>]` table (which are the task's attributes), and the model tables `sampling`, `extra_body` and `extra_headers`, which pass their contents through to the backend. `study.toml` reads only the tables listed in section 2.1.
+Unknown keys are refused in every table below, with the known keys listed (`Section.reject_unknown`). The exceptions are the keys of a `[tasks.<id>]` table (which are the task's attributes), and the model tables `sampling`, `extra_body` and `extra_headers`, which pass their contents through to the backend. `study.toml` reads only the tables listed in section 2.1.
 
 ### 2.1 study.toml
 
@@ -310,10 +310,6 @@ uv run python -m expcore report STUDY
 
 `check` takes the batch directory `STUDY/out/runs`, not the study directory. `analyze` and `report` refuse until `check` has written its result ("no replay-check.json ... run python -m expcore check ... first"). For the five-file study, `run` dispatches 2 attempts of 2 runs, `check` prints "2 of 2 records passed", `analyze` writes `out/export.json`, `out/scores.json` and `out/analysis.json`, and `report` writes `out/report.md`. A second `run` resumes the finished campaign and dispatches nothing.
 
-## Mistakes the loader does not catch yet
+## What the loader passes through unchecked
 
-The loader accepts each of these, and the study fails later or silently. They are tracked in issue #580.
-
-- An unknown key under `[identity]` in `study.toml`: ignored, with no message.
-- A vendor key in a model's `sampling`, `extra_body` or `extra_headers` that passes the backend's rules is sent as it is, by design: a misspelt one reaches the endpoint, which may ignore it.
-- A `health_kind` (or `identity_kind`) equal to the treatment kind of a condition: `Scheduler.__init__` raises a raw `ValueError` traceback, not a `ConfigError`.
+A vendor key in a model's `sampling`, `extra_body` or `extra_headers` that passes the backend's rules is sent as it is, by design: a misspelt one reaches the endpoint, which may ignore it.

@@ -10,7 +10,7 @@ The first release: what a study needs to run end to end on the core (agent loop,
 
 ### Added
 
-- `docs/minimal-study.md`: which plugin members and configuration keys a study needs, which it may leave out and their defaults, the order of the steps that refuse a study, a study of five files, and the mistakes the loader does not catch yet (#566).
+- `docs/minimal-study.md`: which plugin members and configuration keys a study needs, which it may leave out and their defaults, the order of the steps that refuse a study, a study of five files, and what the loader passes through unchecked (#566).
 - `docs/records.md`: every field of the run record's latest schema, with its type, whether it is always present, and what it means, plus the closed vocabularies and what a `skipped` tool call is; a test holds it to the schema (#571).
 - `python -m expcore example` warns at once when `run` would refuse the installed core (its commit unknown, or the installed core stale), with how to install it, instead of leaving the first `run` to say so (#569; `expcore.provenance.core_check.core_warning`).
 - A sandbox can fetch one file the agent left outside its collected output, after the collection and before the stop, with the collection's copy rules and a record per call (O99; `FileFetch.fetch(path, base)` on `DockerSandbox` and `ApptainerSandbox`, `expcore_onedata.sandbox.fetch`).
@@ -304,6 +304,7 @@ For readers of the commits before this release:
 
 ### Fixed
 
+- A `[scheduler]` `health_kind` or `identity_kind` that a condition declares as its treatment is refused when the study loads, naming campaign.toml, the key and the condition, from `load_study` and from `check_study`; before, `run` stopped with a raw `ValueError` from the scheduler's constructor, which keeps the rule for a campaign built in code. An unknown key under `[identity]` in `study.toml` is refused as the other tables' are, naming the known keys; before, it was ignored (#580; `expcore.study.config._check_scheduler_kinds`, `expcore.campaign.factors.IDENTITY_KEYS`).
 - Three plugin mistakes that failed late now fail at once (#580): `check` refuses a batch that holds no record, which it passed as "0 of 0" while the study's executor wrote nothing; a plugin whose executor is not callable (`None`, for one) is refused when it loads, where every attempt used to end as a harness error; and a scorer object without a `name` is refused at load, saying what to add, instead of stopping `run` with a raw `RecordError`.
 - A misspelt table in `study.toml` (a table the core does not read) and a `[scheduler.unit_caps]` cap on a name that is no model's unit are refused when the study loads, naming the known tables or the plan's units; before, both silently did nothing (#580; `expcore.study.config.STUDY_TABLES`, `expcore.campaign.config.check_unit_caps`).
 - A one-arm estimate (`[descriptives.<name>]`) whose `cluster` is not an attribute of every task is refused when the study loads, as a contrast's is; before, `run` completed and `analyze` stopped with a bare `ValueError` (#580; `expcore.study.config._check_clusters`).
