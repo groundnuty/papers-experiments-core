@@ -247,6 +247,18 @@ def test_check_refuses_the_batch_of_a_run_whose_executor_wrote_no_record(tmp_pat
     assert not (root / "out" / "runs" / "replay-check.json").exists()
 
 
+def test_every_kind_of_batch_is_refused_when_its_check_counted_no_record(tmp_path):
+    """#580: the refusal is one step that a campaign's batch and a merged batch both pass before the check is written,
+    so neither writes a check of no record."""
+    from expcore.study import pipeline
+
+    with pytest.raises(pipeline.Refused, match="the batch holds no record"):
+        pipeline._refuse_empty(tmp_path, {"n_records": 0})
+    pipeline._refuse_empty(tmp_path, {"n_records": 1})  # one record is a batch to check
+    source = Path(pipeline.__file__).read_text(encoding="utf-8")
+    assert source.count("write_check(directory, check)") == source.count("_refuse_empty(directory, check)") == 3
+
+
 def test_c37_a_scheduler_kind_the_vocabulary_lacks_is_refused_naming_campaign_toml_and_the_key(tmp_path):
     """C37: the kinds the scheduler charges its own failures to must be known kinds."""
     loaded = load_study(make_copy(tmp_path, "scheduler-kind"))
