@@ -95,6 +95,16 @@ def test_each_closed_vocabulary_lists_exactly_the_values_of_its_constant(name, v
     assert CODE.findall(vocabulary_row(page(), name)) == list(values)
 
 
+@pytest.mark.parametrize(("heading", "values"), [("Outcome names", OUTCOMES), ("Tool-call statuses", TOOL_STATUSES)])
+def test_each_detail_table_has_one_row_per_value_of_its_constant(heading, values):
+    """The outcome names and the tool-call statuses also have a table of their own, one row per value, in order."""
+    text = page()
+    start = text.index(f"\n### {heading}\n")
+    body = text[start + 1 :].split("\n#", 1)[0]  # from the heading to the next heading
+    firsts = re.findall(r"^\| `([a-z_]+)` \|", body, re.M)
+    assert firsts == list(values)
+
+
 def test_the_core_s_infrastructure_kinds_are_listed_from_its_own_constant():
     listed = vocabulary_row(page(), "Infrastructure kinds").partition(";")[0]
     assert CODE.findall(listed) == list(CORE_KINDS)

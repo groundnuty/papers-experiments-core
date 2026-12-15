@@ -40,9 +40,9 @@ A platform layer registers further kinds when its kinds module is imported (the 
 | `output_cap` | a reply with no tool call stopped at the output limit, so it is no answer |
 | `malformed_end` | a tool call had malformed arguments and `malformed_policy` is `end` |
 | `leaked_tool_call` | a reply with no tool call wrote a call to an offered tool as text or in its reasoning; the call was not run |
+| `harness_defect` | harness or tool code crashed on valid input; `outcome.defect` identifies the crash. Set aside and never scored: the run is held as `harness_error`. In a single-host campaign store it goes back to pending when the campaign next opens, after the fix; in an elastic campaign ledger it stays so until an operator reopens it (`reopen-run`) |
 | `error` | the model or endpoint failed in a way that is the attempt's own (a context overflow, a plain 400); `outcome.error_type` names it |
-| `infrastructure` | the endpoint, sandbox or a tool server failed; `outcome.infra_kind` names the kind. The attempt is set aside and re-run unless `outcome.treatment` is true |
-| `harness_defect` | harness or tool code crashed on valid input; `outcome.defect` identifies the crash. Set aside and never scored: the run is held as `harness_error` and goes back to pending when the campaign next opens, after the fix |
+| `infrastructure` | the endpoint, sandbox or a tool server failed; `outcome.infra_kind` names the kind. The attempt is set aside and re-run unless `outcome.treatment` is true (and even then when `record.set_aside` holds) |
 
 ### Tool-call statuses
 
@@ -90,7 +90,7 @@ Where: the top level of the record file (the `RunRecord` attributes).
 |---|---|---|---|
 | `run_key` | str | always | The run's identity text: the factors' `name=value` pairs in the study's identity order, joined by `\|`, each value percent-encoded. The record's file name is the SHA-256 of this text, a dot and the attempt number (`<sha256>.<attempt>.json`). |
 | `factors` | dict | always | The factor values the run key was built from, name to level: the built-in `task`, `model` and `seed` plus the study's own factors. |
-| `attempt` | int | always | The attempt number of this run, a non-negative integer. Two leases of one run can each have an attempt of the same number, so the run key, the lease id and the attempt name an attempt. |
+| `attempt` | int | always | The attempt number of this run, a non-negative integer. It is not unique: an attempt that cost the run no attempt (interrupted, or an uncharged infrastructure failure such as `key_rejected` or `budget_hold`) runs again under the same number, and two leases of one run can each have an attempt of one number. |
 | `treatment_kinds` | list | always | The infrastructure kinds the run's condition declares as its treatment, sorted, each once; empty when it declares none. `outcome.treatment` is derived from it. |
 | `route` | dict | always | How the requests went: the backend's description (`backend`, `model`, `base_url` without credentials, `sdk_versions`, `seed`, `seed_honoured`, `retries`, `retry_events`, `read_timeouts`, `abandoned_request`, `rate_limited_429`, `usage_seen`, and what the server reported: `served_model_ids`, `system_fingerprints`, `served_settings`, and others), plus `settings` (each distinct settings set a request carried, keyed by its SHA-256) and `settings_sent_sha256` (the key of the latest). The keys vary with the backend; a stub backend has fewer. |
 | `prompt` | dict | always | The prompts and the tool manifest the model was given; see `prompt`. |
@@ -286,7 +286,7 @@ Where: `outcome`.
 | `infra_kind` | str or None | always | The infrastructure kind; set exactly when `name` is `infrastructure`, otherwise null. |
 | `error_type` | str or None | always | The exception class name (`ContextOverflow` when the conversation outgrew the window); set exactly when `name` is `error`, otherwise null. |
 | `defect` | dict or None | always | The harness defect, as a `defect` entry; set exactly when `name` is `harness_defect`, otherwise null. |
-| `treatment` | bool | always | True when the attempt is a scored final attempt because its condition's manipulation is this fault: an infrastructure outcome of a kind the condition declares as treatment, that can be one, after at least one completed model turn, and, where a target is declared, naming it while the fault injector held it down. False otherwise. |
+| `treatment` | bool | always | True when the outcome is its condition's manipulation, so the attempt is final and scored unless the record is set aside (`record.set_aside`): an infrastructure outcome of a kind the condition declares as treatment, that can be one, after at least one completed model turn, and, where a target is declared, naming it while the fault injector held it down. False otherwise. |
 | `infra_target` | str | optional: absent means not recorded | The position label (such as `providers[1]`) of the target an infrastructure failure was attributed to. Absent when the failure names none. |
 
 ### `defect`

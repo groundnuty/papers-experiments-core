@@ -13,7 +13,7 @@ import re
 import sqlite3
 import subprocess
 import sys
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -176,6 +176,31 @@ def test_the_example_s_rule_for_a_call_that_reached_its_tool(resumed):
     never += [call("error", "UnknownTool"), call("error", "InvalidArguments")]
     assert [plugin.reached_the_tool(c) for c in reached] == [True] * len(reached)
     assert [plugin.reached_the_tool(c) for c in never] == [False] * len(never)
+
+
+def test_the_example_scorer_on_lookups_that_ran_failed_or_never_reached_the_tool(resumed):
+    """The scorer itself, on varied calls of one finished record: a lookup that ran and failed counts and fails the
+    platform axis; one the loop refused before dispatch counts neither way; a run whose only lookup never ran reads
+    failed, as a run with no lookup does."""
+    plugin = import_plugin_module(load_study(resumed.root))
+    records = [record_of(resumed, entry) for entry in resumed.read("export.json")["analysed_attempts"]]
+    clean = [r for r in records if r.outcome["name"] == "finished" and {c["status"] for c in r.tool_calls} == {"ok"}]
+    record = clean[0]
+    ok = next(c for c in record.tool_calls if c["name"] == "lookup")
+    others = [c for c in record.tool_calls if c["name"] != "lookup"]
+
+    def scored(*lookups):
+        result = plugin.TinyScorer().score(replace(record, tool_calls=[*lookups, *others]))
+        return result["outcomes"]["lookups"], result["axes"]["platform"]
+
+    def like(status, error_class):
+        return {**ok, "status": status, "error_class": error_class}
+
+    assert scored(ok) == (1.0, "served")
+    assert scored(ok, like("error", "ToolError")) == (2.0, "failed")
+    assert scored(like("error", "UnknownTool"), ok) == (1.0, "served")
+    assert scored(like("error", "InvalidArguments"), ok) == (1.0, "served")
+    assert scored(like("malformed", "MalformedArguments")) == (0.0, "failed")
 
 
 def test_the_subset_condition_only_ran_on_its_tasks(resumed):

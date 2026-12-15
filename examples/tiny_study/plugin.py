@@ -180,7 +180,8 @@ class TinyScorer:
     handed out. A snapshot that failed (`"ok": false`) or is missing gives None, never 0.
 
     `lookups` and the platform axis count only the lookups that reached the tool (`reached_the_tool`): a turn-capped
-    run's last reply, or a malformed call, asked for one that never ran, so it is neither a lookup nor a failure.
+    run's last reply, or a malformed call, asked for one that never ran, so it is neither a lookup nor a failure. A run
+    with no lookup that reached the tool reads `failed`, as a run with no lookup at all does: nothing was served.
     """
 
     name = "tiny"
