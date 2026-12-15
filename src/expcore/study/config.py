@@ -355,12 +355,15 @@ def _pattern_problem(pattern: str) -> str | None:
 
 
 def _check_clusters(study: str, tasks: Mapping[str, Task], loaded: Preregistration) -> None:
-    """Every contrast clusters by an attribute; a task without it would silently leave the contrast."""
-    for contrast in loaded.contrasts.values():
-        absent = [t.id for t in tasks.values() if contrast.cluster not in t.attributes]
+    """Every contrast and every one-arm estimate clusters by an attribute; a task without it would silently leave the
+    contrast, or stop the analysis after the whole campaign ran (#580)."""
+    units = [("contrast", c.name, c.cluster) for c in loaded.contrasts.values()]
+    units += [("descriptive", d.name, d.cluster) for d in loaded.descriptives.values()]
+    for kind, name, cluster in units:
+        absent = [t.id for t in tasks.values() if cluster not in t.attributes]
         if absent:
             raise ConfigError(
-                f"{loaded.source}: contrast {contrast.name!r} clusters by {contrast.cluster!r}, which task "
+                f"{loaded.source}: {kind} {name!r} clusters by {cluster!r}, which task "
                 f"{absent[0]!r} of {study} does not have as an attribute"
             )
 

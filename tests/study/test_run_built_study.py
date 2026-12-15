@@ -29,6 +29,7 @@ from expcore.campaign.shard_run import ShardMismatch
 from expcore.config.loading import ConfigError
 from expcore.provenance.codestamp import write_stamp
 from expcore.records.record import load_record
+from expcore.stats.onearm import DescriptiveSpec
 from expcore.study.config import STUDY_FILE, check_study, load_study
 from expcore.study.pipeline import run_built_study, run_study
 
@@ -224,6 +225,17 @@ def test_c37_a_task_without_the_attribute_a_contrast_clusters_by_is_refused(tmp_
     bare = dataclasses.replace(loaded.tasks["lake"], attributes={})
     with pytest.raises(ConfigError, match=r"clusters by 'region', which task 'lake' of tiny-study does not have"):
         run_built_study(dataclasses.replace(loaded, tasks={**loaded.tasks, "lake": bare}))
+    assert not (loaded.root / "out").exists()
+
+
+def test_a_one_arm_estimate_clustering_by_an_attribute_a_task_lacks_is_refused_before_anything_runs(tmp_path):
+    """#580: a one-arm estimate clusters by a task attribute as a contrast does. A task without it was found only by
+    `analyze`, after the whole campaign ran, as a bare ValueError; the loader now refuses it, so the entry does too."""
+    loaded = load_study(make_copy(tmp_path, "descriptive-attribute"))
+    estimate = DescriptiveSpec(name="accuracy-alone", conditions=("baseline",), cluster="terrain", outcome="accuracy")
+    prereg = dataclasses.replace(loaded.prereg, descriptives={"accuracy-alone": estimate})
+    with pytest.raises(ConfigError, match=r"descriptive 'accuracy-alone' clusters by 'terrain', which task '"):
+        run_built_study(dataclasses.replace(loaded, prereg=prereg))
     assert not (loaded.root / "out").exists()
 
 
