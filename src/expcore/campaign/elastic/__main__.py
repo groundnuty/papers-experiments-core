@@ -636,8 +636,8 @@ def _parser() -> argparse.ArgumentParser:
         "--charged",
         required=True,
         type=_whole_number,
-        help="the run's charged count afterwards (its next lease's attempt base): from 0 to below max_attempts, "
-        "and not above its count now",
+        help="the run's charged count afterwards (its next lease's attempt base), below max_attempts: from 0 to its "
+        "count now; with --recollect, from its count now to that count plus one for each of its counted leases",
     )
     recovering.add_argument(
         "--source", required=True, type=Path, help="the sealed final ledger the working copy was made from (read-only)"

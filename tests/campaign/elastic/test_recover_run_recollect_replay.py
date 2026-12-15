@@ -417,3 +417,37 @@ def test_the_replay_refuses_a_recollect_of_a_run_with_a_lease_whose_charged_adde
         match=rf"recollects run .*, whose lease {found.leases[0]} holds {re.escape(repr(added))} as its charged_added",
     ):
         _facts(found)
+
+
+def test_the_replay_refuses_a_recollect_on_a_ledger_made_before_the_column_charged_added(tmp_path):
+    """A ledger without `charged_added` gives the replay no count to check a recollect's charge against, so a recollect
+    there is refused rather than read as every lease adding 0: here the forged event lowers a run done on 1 charged
+    attempt to 0, which a ledger with the column refuses as below the run's own count."""
+    found = done_run(tmp_path, charges=(1,))
+    recollect_found(found, charged=1)
+    _facts(found)
+    sql(found.path, "ALTER TABLE leases DROP COLUMN charged_added")
+    _forge_the_last_event_and_the_row(found, prior_charged=0, charged=0)
+    with pytest.raises(LedgerRefused, match=r"recollects run .*, but the ledger predates the column charged_added"):
+        _facts(found)
+
+
+def test_the_replay_refuses_a_second_recovery_with_no_lease_issued_since_the_first(tmp_path):
+    """`recover-run` refuses a pending run, so a recovery always follows an issue. A forged recovery right after a
+    recollect, with a rule that names no lease, would otherwise lower the recollected run's count below its own."""
+    found = done_run(tmp_path, charges=(1,))
+    recollect_found(found, charged=1)
+    _facts(found)
+    last = events_of(found.path)[-1]
+    detail = {"rule": "waiver", "prior_lease_id": None, "prior_state": "pending", "prior_charged": 1, "charged": 0}
+    sql(
+        found.path,
+        "INSERT INTO events(at, kind, run_key, lease_id, federation, detail) VALUES (?, ?, ?, NULL, NULL, ?)",
+        last["at"] + 1,
+        last["kind"],
+        found.run_key,
+        json.dumps(detail, sort_keys=True),
+    )
+    sql(found.path, "UPDATE runs SET charged=0 WHERE run_key=?", found.run_key)
+    with pytest.raises(LedgerRefused, match=r"recovers run .* again with no lease issued since its recovery at event"):
+        _facts(found)

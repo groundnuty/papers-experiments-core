@@ -174,6 +174,7 @@ def read_ledger(data: bytes, sha256: str, where: object = LEDGER_SNAPSHOT) -> Le
             config = LedgerConfig.from_json(meta["config"])
             runs = {row["run_key"]: _run_row(row) for row in db.execute("SELECT * FROM runs ORDER BY seq")}
             leases = {row["id"]: _lease_row(row) for row in db.execute("SELECT * FROM leases ORDER BY id")}
+            charged_column = "charged_added" in {row["name"] for row in db.execute("PRAGMA table_info(leases)")}
             joined_on = _platforms(db)
             events = [dict(row) for row in db.execute("SELECT * FROM events ORDER BY seq")]
             views = _Views(db, config)  # the ledger's own reads of its money and settlements, over the snapshot
@@ -192,7 +193,7 @@ def read_ledger(data: bytes, sha256: str, where: object = LEDGER_SNAPSHOT) -> Le
     by_lease = {settlement.lease_id: settlement for settlement in settled}
     facts = LedgerFacts(sha256, config, meta.get("environment"), runs, leases, in_force, by_lease, locked)
     facts = replace(facts, declarations=None if logged is None else tuple(logged), environments=environments)
-    _replay(facts, events, where)
+    _replay(facts, events, where, charged_column=charged_column)
     low = frozenset(e["lease_id"] for e in events if e["kind"] in ("settle_contradicted", "cap_failed"))
     return replace(facts, contradicted=low)
 
@@ -239,8 +240,9 @@ def _lease_row(row: Any) -> LeaseRow:
 class _Replay:
     """The counting rule, applied to the events in their sequence."""
 
-    def __init__(self, facts: LedgerFacts, where: object) -> None:
+    def __init__(self, facts: LedgerFacts, where: object, *, charged_column: bool = True) -> None:
         self.facts, self.where = facts, where
+        self.charged_column = charged_column  # False: the ledger predates `charged_added`, so no recollect is checked
         self.done: set[str] = set()
         self.ended_by: dict[str, int] = {}  # the counted lease that made each done run done
         self.counted: dict[str, int] = {}  # how many leases of each run were settled counted so far
@@ -295,6 +297,12 @@ class _Replay:
         elif kind == "lost":
             self.settled[lease_id] = "lost"
         elif kind == RECOVER:  # an operator put the run back to pending with no latest lease (`recoverrun`)
+            if run in self.recovered:  # `recover-run` refuses a pending run: a recovery always follows an issue
+                raise self.refuse(
+                    event,
+                    f"recovers run {run} again with no lease issued since its recovery at event "
+                    f"{self.recovered[run][0]}",
+                )
             was_done = run in self.done
             if was_done:
                 self.recollect(event, run, detail)
@@ -356,6 +364,12 @@ class _Replay:
             return None
         for lease_id in self.since.get(run, ()):
             added = self.facts.leases[lease_id].charged_added
+            if not self.charged_column:
+                raise self.refuse(
+                    event,
+                    f"recollects run {run}, but the ledger predates the column charged_added, so the run's charged "
+                    "count before the recollect cannot be checked",
+                )
             if not _count(added):
                 raise self.refuse(
                     event,
@@ -381,11 +395,11 @@ def _is_lease(found: object, expected: int | None) -> bool:
     return found == expected and (found is None or _whole(found))
 
 
-def _replay(facts: LedgerFacts, events: list[Mapping[str, Any]], where: object) -> None:
+def _replay(facts: LedgerFacts, events: list[Mapping[str, Any]], where: object, *, charged_column: bool = True) -> None:
     """Refuse a ledger whose runs' latest leases, done runs, settled leases or counted outcomes are not what its events
     give. The ledger's own arithmetic of charged attempts and money (losses, settlements, ceilings) is not repeated:
     the merge reads each lease's charge, and each run's attempts come from its counted store."""
-    replay = _Replay(facts, where)
+    replay = _Replay(facts, where, charged_column=charged_column)
     for event in events:
         if event["lease_id"] is not None and event["lease_id"] not in facts.leases:
             raise replay.refuse(event, "names a lease the ledger does not hold")

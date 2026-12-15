@@ -112,7 +112,8 @@ def test_the_event_names_the_rule_the_lease_set_aside_the_lists_hash_the_source_
         ((), 0, 0),  # kept: a successful attempt added none
         ((), 0, 1),  # the lost attempt counted too
         ((1,), 0, 1),
-        ((1,), 0, 2),  # above the run's own count by two: its two counted leases
+        ((1,), 0, 2),  # above the run's own count by one
+        ((0,), 0, 2),  # above the run's own count by two: its two counted leases (the first charged nothing)
         ((), 1, 1),
         ((), 1, 2),
     ],
