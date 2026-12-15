@@ -622,7 +622,8 @@ class CellRunner:
         began = time.monotonic()
         try:
             note = dict(self._stop())
-        except Exception as e:
+        except Exception as e:  # the step has its class; the log has the rest, as nothing else reports this thread
+            log.error("the sandbox's stop at a cell's deadline raised: %s", describe_error(e))
             note = {"ok": False, "error": f"the stop raised {type(e).__name__}"}
         with self.meta_lock:
             record["steps"].append({"step": "stopped", "teardown_s": round(time.monotonic() - began, 3), **note})
