@@ -33,6 +33,9 @@ used once (`release.take_listed`). A bare name, the form before serials, or anot
 said once with the line that would end the stop in force (`release.say_refused`); a name with no stop in force is left
 alone. A stop recorded before serials is given one at the start (`reconcile`), in a transaction with its event, before
 anything can end it. A record that cannot be read stops everything: the gate fails closed.
+
+A study's pipeline gives the stops the release file `out/release.txt` unless the campaign names one (`campaign.toml`
+cannot, #587), and a hold names a file in the store's own directory by its name there (`HarnessStops._where`).
 """
 
 import datetime as dt
