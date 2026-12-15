@@ -145,7 +145,7 @@ A top-level `[models]` table with at least one entry; unknown top-level keys are
 | `accepted_fingerprints` | Optional | `()`: the model's served identity is checked against a baseline pinned at the first observation | Array of fingerprints; `[]` is refused ("leave it out to declare none"); refused on `anthropic`. The set is in no model's digest, but it is in `models.toml`, and the whole file's hash is in the campaign fingerprint. For a plain campaign the set must therefore be right before the first start: resuming under an edited file is refused as a changed configuration. Only an elastic campaign grows the set, through its ledger (`python -m expcore.campaign.elastic declare`). The study guide asks for it before a first start for an endpoint that load-balances one model across deployments. |
 | `base_url` | Required for `openai_compat` and `anthropic`; refused on `stub` | none | http or https with a host. |
 | `key_env` / `key_file` | `anthropic`: exactly one required. `openai_compat`: optional, at most one. `stub`: refused. | none | |
-| `aliases`, `sampling`, `extra_body`, `max_output_tokens`, `echo_reasoning_field`, `prompt_cache_ttl`, `session_header`, `deployment_header`, `extra_headers` | Optional | `()`, `{}`, `{}`, none, none, none, none, none, `{}` | Per-backend rules in `config.models._rule_problems`. A stub takes no `sampling` or `extra_body`. The keys inside `sampling`, `extra_body` and `extra_headers` are passed to the backend and not checked. |
+| `aliases`, `sampling`, `extra_body`, `max_output_tokens`, `echo_reasoning_field`, `prompt_cache_ttl`, `session_header`, `deployment_header`, `extra_headers` | Optional | `()`, `{}`, `{}`, none, none, none, none, none, `{}` | Per-backend rules in `config.models._rule_problems`. A stub takes no `sampling` or `extra_body`. Beyond those rules (an `anthropic` entry's `sampling` takes only `temperature`, `top_p` and `top_k`; fields the adapter sets itself, a key in both `sampling` and `extra_body`, and header names that the client sets or that look like a secret are refused), the keys inside `sampling`, `extra_body` and `extra_headers` are passed to the backend unchecked. |
 
 ### 2.4 preregistration.toml
 
@@ -175,7 +175,7 @@ A top-level `[models]` table with at least one entry; unknown top-level keys are
 
 - The study directory is a git repository with its changes committed, or carries a readable `.code-stamp.json`. Without either, `run` refuses: "the code version is unknown". Code that is unknown is refused even with `--allow-dirty`.
 - The dirty check covers the whole worktree's tracked files, not only the files `[study] code` names: an uncommitted edit to `campaign.toml` is refused as "uncommitted changes" even when `code` does not list it. An untracked file outside `code`, `out/` included, is not dirty. `--allow-dirty` runs anyway.
-- The core's own checkout is held to the same rule (`require_core`).
+- The core's own identity is held to the same refusal (`require_core`), but a core checkout counts as dirty only where a build of the core reads (`src/`, the example, and its project and build files), and an installed wheel by its recorded build.
 
 ### 3.2 The example with everything removable removed
 
@@ -200,7 +200,7 @@ The table lists the parts of `examples/tiny_study` and whether a study can do wi
 | In `study.toml`: the `[conditions]` table | No | At least one condition. |
 | In `campaign.toml`: `order_seed`, `seeds`, `models`, the five `[agent]` caps | No | |
 | In `models.toml`: per model `backend`, and `status = "frozen"` | No | |
-| In `preregistration.toml`: `alpha`, `[bootstrap] replicates` and `seed`, a Holm family or `exploratory_only`, one contrast with `estimator` and `cluster` | No | |
+| In `preregistration.toml`: `alpha`, `[bootstrap] replicates` and `seed`, and either a Holm family with one contrast (its `conditions`, or a `factor` with `levels`; its `estimator`, `cluster`, and `outcome` or ratio keys) or `exploratory_only = true` with one descriptive | No | |
 
 ### 3.3 A study from scratch
 
@@ -295,7 +295,7 @@ def build(context: StudyContext) -> StudyPlugin:
 
 The names must agree across the files. The descriptive's `conditions` name conditions of `study.toml`, its `outcome` is a key of the `outcomes` the scorer returns, and its `cluster` is an attribute of every task. `models` in `campaign.toml` lists keys of `models.toml`. The plugin gives `prompts` and `tools` one hash for the only condition; a real study hashes its prompt template and its tool manifest.
 
-A confirmatory contrast compares two conditions, so it needs at least one declared factor: a study with no declared factor has one condition only. A study without a contrast must say `exploratory_only = true` and declare a descriptive, as this one does. To add a contrast, declare a factor in `[factors.<name>]`, give each condition a level of it, and write a `[contrasts.<name>]` table and a `holm_family` as the example's `preregistration.toml` does.
+A confirmatory contrast compares two conditions, so it needs at least one declared factor: a study with no declared factor has one condition only. A study without a contrast must say `exploratory_only = true` and declare a descriptive, as this one does. To add a contrast: declare a factor in `[factors.<name>]`, add a second condition, give each condition a level of the factor, add the factor to `[identity] order`, write a `[contrasts.<name>]` table and a `holm_family` as the example's `preregistration.toml` does, and remove `exploratory_only = true`, which a Holm family refuses.
 
 ### 3.4 Running it
 
@@ -318,5 +318,5 @@ The loader accepts each of these, and the study fails later or silently. They ar
 - `executor=None`: the plugin loads, every attempt fails as a harness error, and `run` exits 3 with dispatch stopped.
 - A scorer object without a `name` attribute: `run` fails with a raw `RecordError` traceback (from `check_scorers`), not a `ConfigError`.
 - An unknown key under `[identity]` in `study.toml`: ignored, with no message.
-- Unknown keys in a model's `sampling`, `extra_body` or `extra_headers`: not checked, by design, because the tables pass through to the backend.
+- A vendor key in a model's `sampling`, `extra_body` or `extra_headers` that passes the backend's rules is sent as it is, by design: a misspelt one reaches the endpoint, which may ignore it.
 - A `health_kind` (or `identity_kind`) equal to the treatment kind of a condition: `Scheduler.__init__` raises a raw `ValueError` traceback, not a `ConfigError`.
