@@ -25,7 +25,19 @@ entry copied must be the object the listing showed: its device, inode, kind and 
 and `expect` (counted, so two names of one file are two entries), and a file is read up to its listed size only. The
 copy is written through descriptors too, each entry created anew (`O_EXCL`), given to `uid:gid` with `fchown` and
 mode 0644 or 0755. Anything else (a link, a special file, an object the listing did not show, one missing) stops it
-with exit code 3; an OS error with 1. The caller removes what was written either way.
+with exit code 3; an OS error with 1. The caller removes what was written either way. With `report_created` (a fetch's
+copy of one file, `fetch.py`), the helper writes `created <device>:<inode>` on stdout as soon as it has created the
+copy, before a byte of it is written, so a caller that removes only what it created knows that file even when the copy
+then fails, and never takes a file another put at `dest` (whose `O_EXCL` creation fails) for its own.
+
+`pin` (a fetch of a container's `/tmp`, `fetch.BehindRoot`, either operation): before anything is read, the process
+`pid` is pinned by a descriptor of its `/proc/<pid>` (a later process given that pid is never reached through it), its
+`cgroup` read through that descriptor must name the container's full id as a name of a path, `<id>` (the cgroupfs
+driver) or `docker-<id>.scope` (the systemd driver), on cgroup v1 or v2, and `under` is opened without following a link
+from the process's root, reached through the same descriptor; the operation then runs on that directory, the helper's
+working directory, so a `dest` that is not absolute (it would be opened from the agent's `/tmp`) stops it first. A
+process that is not the container's (another one given the pid, a pid read in another PID namespace) stops it with exit
+code 3, as a relative `dest` does.
 """
 
 import json
@@ -52,6 +64,40 @@ KINDS = {
 
 class Mismatch(Exception):
     """The tree is not what the listing showed."""
+
+
+def pin(request):
+    """The request with its root the directory `under` of the pinned process's root, the helper's working directory
+    (the module's docstring); the request as it is without `pin`."""
+    pinned = request.get("pin")
+    if pinned is None:
+        return request
+    if "dest" in request and not os.path.isabs(request["dest"]):
+        raise Mismatch("a destination that is not absolute would be opened from the pinned process's directory")
+    pid, container = pinned["pid"], pinned["container"]
+    if type(pid) is not int or pid <= 1:
+        raise Mismatch("the process to pin is not a pid")
+    if not isinstance(container, str) or len(container) != 64 or set(container) - set("0123456789abcdef"):
+        raise Mismatch("the container is not named by its full id")
+    process = os.open(os.path.join(pinned["proc"], str(pid)), NO_FOLLOW_DIR | os.O_CLOEXEC)
+    try:
+        with open(os.open("cgroup", os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=process), "rb") as handle:
+            lines = handle.read(1 << 16).decode("utf-8", "replace").splitlines()
+        names = {container, "docker-" + container + ".scope"}
+        if not any(names & set(line.split(":", 2)[2].split("/")) for line in lines if line.count(":") >= 2):
+            raise Mismatch("the pinned process is not the container's")
+        root = os.open("root", O_PATH | os.O_DIRECTORY | os.O_CLOEXEC, dir_fd=process)  # a magic link: followed
+    finally:
+        os.close(process)
+    try:
+        under = os.open(pinned["under"], NO_FOLLOW_DIR | os.O_CLOEXEC, dir_fd=root)
+    finally:
+        os.close(root)
+    try:
+        os.fchdir(under)
+    finally:
+        os.close(under)
+    return dict(request, root=".")
 
 
 def kind_of(mode):
@@ -174,6 +220,7 @@ def copy(request):
     ids = (int(request["uid"]), int(request["gid"]))
     parts = [os.fsencode(p) for p in request["parts"]]
     dest = os.fsencode(request["dest"])
+    report = created if request.get("report_created") else None
     parent = os.open(os.path.dirname(dest), NO_FOLLOW_DIR)
     directory = os.open(request["root"], NO_FOLLOW_DIR)
     for depth, part in enumerate(parts[:-1]):
@@ -183,7 +230,7 @@ def copy(request):
         directory = child
     if parts:
         same(directory, ancestors[len(parts) - 1])
-        entry(directory, parts[-1], parent, os.path.basename(dest), expect, ids)
+        entry(directory, parts[-1], parent, os.path.basename(dest), expect, ids, report)
     else:  # the output is the root itself
         copy_directory(directory, os.fstat(directory), parent, os.path.basename(dest), expect, ids)
     if any(value[2] for value in expect.values()):
@@ -207,13 +254,14 @@ def expected(info, expect):
     return found
 
 
-def entry(src_dir, name, dst_dir, dst_name, expect, ids):
-    """Copy one entry and, for a directory, all it holds; every object opened without following a link."""
+def entry(src_dir, name, dst_dir, dst_name, expect, ids, report=None):
+    """Copy one entry and, for a directory, all it holds; every object opened without following a link. `report` is
+    told the file this entry's copy creates (`created`); a directory's is not reported."""
     lstat = os.stat(name, dir_fd=src_dir, follow_symlinks=False)
     if stat.S_ISREG(lstat.st_mode):
         source = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=src_dir)
         try:
-            copy_file(source, lstat, dst_dir, dst_name, expect, ids)
+            copy_file(source, lstat, dst_dir, dst_name, expect, ids, report)
         finally:
             os.close(source)
     elif stat.S_ISDIR(lstat.st_mode):
@@ -233,10 +281,19 @@ def opened_as_listed(source, lstat, expect):
     return expected(info, expect)
 
 
-def copy_file(source, lstat, dst_dir, dst_name, expect, ids):
+def created(target):
+    """Say which file the copy created anew (`report_created`), before a byte is written to it: its device and inode."""
+    info = os.fstat(target)
+    sys.stdout.write(f"created {info.st_dev}:{info.st_ino}\n")
+    sys.stdout.flush()
+
+
+def copy_file(source, lstat, dst_dir, dst_name, expect, ids, report=None):
     size = opened_as_listed(source, lstat, expect)[1]
     target = os.open(dst_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=dst_dir)
     try:
+        if report is not None:
+            report(target)
         left = size
         while left > 0:
             block = os.read(source, min(CHUNK, left))
@@ -271,6 +328,7 @@ def main():
     sys.setrecursionlimit(20000)
     more_descriptors()
     try:
+        request = pin(request)
         if operation == "list":
             listing(request, sys.stdout.buffer)
         elif operation == "copy":
