@@ -178,6 +178,19 @@ class HarnessStops:
         state = self.load()
         return frozenset(state["models"]), state["all"] is not None or bool(state.get("unreadable"))
 
+    def _where(self) -> str | None:
+        """How a hold names the release file; None without one. A file in the store's own directory (`out/` of a study)
+        is named by its name there; a file elsewhere only generally, since the store, which may be published, must not
+        carry a path of this host."""
+        path = self.cfg.release_file
+        if path is None:
+            return None
+        try:
+            name = path.resolve().relative_to(Path(self.store.path).resolve().parent)
+        except ValueError:
+            return WHERE
+        return f"{WHERE}, {name} in the campaign's output directory"
+
     def hold_reasons(self) -> tuple[dict[str, str], str | None]:
         """Return the sentence of each model's stop, and of the all-stop (None when it is not in force), each naming
         its serial and, with a release file, the line that ends it. An unreadable record stops all."""
@@ -185,7 +198,7 @@ class HarnessStops:
         said = "dispatch of every model is stopped by harness errors"
         if state.get("unreadable"):
             return {}, said
-        where = None if self.cfg.release_file is None else WHERE
+        where = self._where()
         models = {
             m: f"dispatch of {m} is stopped by harness errors{release.told(m, release.serial_of(s), where)}"
             for m, s in state["models"].items()

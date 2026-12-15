@@ -180,6 +180,7 @@ EXPORT_FILE = "export.json"
 SCORES_FILE = "scores.json"
 ANALYSIS_FILE = "analysis.json"
 REPORT_FILE = "report.md"
+RELEASE_FILE = "release.txt"  # in out/, written by hand: the lines that end a harness-error stop (#587)
 OUTPUT_FILES = (EXPORT_FILE, SCORES_FILE, ANALYSIS_FILE, REPORT_FILE)  # what `analyze` and `report` write to out/
 SNAPSHOT_KEY = "snapshot"  # the key of the check that says what its snapshot of the store held
 
@@ -500,7 +501,7 @@ def _build(
     # C50: a campaign that declares its platforms runs on one of them, or not at all
     require_declared(study.campaign.platform_fingerprints, plugin.platform, study.campaign.source)
     leases = None if plugin.probe is None else LeasePool(out_dir(study) / "leases", plugin.lease_keys, plugin.probe)
-    settings = dataclasses.replace(study.campaign.scheduler, exit_when_blocked=True)
+    settings = _with_release_file(dataclasses.replace(study.campaign.scheduler, exit_when_blocked=True), study)
     fingerprint = fingerprint_of(study, plugin)  # from the totals, so every shard has the whole plan's fingerprint
     issued = None if lease is None else fingerprint_sha256(fingerprint)  # what a lease is issued for, as made here
     recorded = _store_fingerprint(out_dir(study) / STATE_FILE)
@@ -531,6 +532,21 @@ def _build(
             raise Refused(str(error)) from None
         print(environment_block(started.spec, fingerprint["environment"]), file=sys.stderr)  # before a store refuses
     return plugin, leases, settings, fingerprint, manifest, started
+
+
+def _with_release_file(settings: SchedulerConfig, study: StudyConfig) -> SchedulerConfig:
+    """`settings` with the harness-error stop's release file defaulted to `out/release.txt` (#587).
+
+    `campaign.toml` cannot name a release file, and without one a stop that has fired never ends: its model's runs stay
+    pending for ever. A file a campaign built in code names is kept. The file is no part of the campaign's fingerprint
+    (`CampaignConfig.caps` reads neither the stop nor its file), so a store recorded without one resumes as before.
+    """
+    stop = settings.harness_stop
+    if stop.release_file is not None:
+        return settings
+    return dataclasses.replace(
+        settings, harness_stop=dataclasses.replace(stop, release_file=out_dir(study) / RELEASE_FILE)
+    )
 
 
 def _store_fingerprint(store: Path) -> dict[str, Any] | None:
