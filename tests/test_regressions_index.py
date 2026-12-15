@@ -1,9 +1,10 @@
 """The regression index and the narrative it points to stay in step (#566).
 
-`docs/regressions.md` holds one line per regression id: the failure, the tests that hold it, a link to the id's line in
+`docs/regressions.md` holds one line per regression id: the failure, the tests that hold it, a link to the id's group in
 `docs/archive/regressions-narrative.md`. The index is not asked to be complete: it names up to a few tests per id, and
 a test that is added later need not appear in it. It is asked not to be wrong: its ids, titles and order are the
-narrative's, its links reach the id they name, and every test it names exists and starts its docstring with the id.
+narrative's, its links reach the group that holds the id, and every test it names exists and starts its docstring
+with the id.
 """
 
 import ast
@@ -15,7 +16,7 @@ ROOT = Path(__file__).resolve().parents[1]
 INDEX = ROOT / "docs" / "regressions.md"
 ARCHIVE = ROOT / "docs" / "archive" / "regressions-narrative.md"
 ENTRY = re.compile(r"^\*\*([A-Z]\d{2})\. (.+?)\*\*")
-LINK = re.compile(r"\[Narrative, line (\d+)\]\(archive/regressions-narrative\.md#L(\d+)\)")
+LINK = re.compile(r"\[Narrative\]\(archive/regressions-narrative\.md#([^)]+)\)")
 TEST_REF = re.compile(r"`(tests/[^`:]+\.py)::([^`]+)`")
 ID = re.compile(r"([A-Z]\d{2})\b")
 
@@ -59,17 +60,21 @@ def test_an_index_entry_is_one_line_so_that_no_narrative_grows_back_into_it():
             assert following == "", f"{line[:5]} continues on the next line: the narrative belongs in the archive"
 
 
-def test_every_narrative_link_names_the_line_of_its_id_in_the_archive():
-    archive = ARCHIVE.read_text(encoding="utf-8").split("\n")
+def slug(heading: str) -> str:
+    """GitHub's anchor of a heading: lower case, punctuation dropped, spaces to hyphens."""
+    return re.sub(r"[^\w\- ]", "", heading.removeprefix("## ").lower()).replace(" ", "-")
+
+
+def test_every_narrative_link_reaches_the_group_of_the_archive_that_holds_its_id():
+    """The link is to a group heading, so a new narrative entry does not move any other entry's link."""
+    group_of = {ident: group for group, ident, _ in entries(ARCHIVE.read_text(encoding="utf-8"))}
     for line in INDEX.read_text(encoding="utf-8").split("\n"):
         match = ENTRY.match(line)
         if not match:
             continue
         link = LINK.search(line)
         assert link, f"{match.group(1)} has no narrative link"
-        assert link.group(1) == link.group(2), f"{match.group(1)}: the link text and its target name different lines"
-        target = archive[int(link.group(2)) - 1]
-        assert target.startswith(f"**{match.group(1)}. "), f"{match.group(1)}: line {link.group(2)} is not its entry"
+        assert link.group(1) == slug(group_of[match.group(1)]), f"{match.group(1)}: the link is not to its group"
 
 
 def test_every_test_an_entry_names_exists_and_starts_its_docstring_with_the_id():
