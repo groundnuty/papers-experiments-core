@@ -137,6 +137,7 @@ def test_the_list_is_one_run_key_per_line_with_blank_lines_comments_spaces_and_c
     listing.write_bytes(f"# header\r\n\r\n   # indented comment\r\n{OTHER}\r\n  {found.run_key}  \r\n".encode())
     done = recollect_found(found, recollect=listing, dry_run=True)
     assert done.list_sha256 == sha256_of(listing)
+    assert recollectlist.read_run_list(listing).keys == frozenset({OTHER, found.run_key})
 
 
 def test_a_list_of_exactly_the_largest_size_is_read(tmp_path):
