@@ -1262,25 +1262,30 @@ class ApptainerSandbox:
         (`collect.Collection`)."""
         with self._fetch_lock:  # after a fetch under way; the cells' generation noted before the quiesce
             self._collected, self._collections, generation = False, self._collections + 1, self._exec_generation
+        collected = False  # set once the copy succeeded; the end of the collection (`_fetchable_after`) is one step
         try:
             self.settle_deadline()
             self._refuse_if_ended()
             try:
                 result = self.collection.run(Path(dest_dir), outputs)
-                self._fetchable_after(generation)
+                collected = True
                 return result
             except BaseException:
                 self.keep_evidence = True
                 raise
         finally:
-            with self._fetch_lock:
-                self._collections -= 1
+            self._fetchable_after(generation, collected)
 
-    def _fetchable_after(self, generation: int) -> None:
-        """A collection that ended makes the run fetchable only when no cell began or ended since the cells' generation
-        it noted before its quiesce, none runs, and no other collection runs (`fetch.py`)."""
+    def _fetchable_after(self, generation: int, collected: bool) -> None:
+        """A collection ends, however it ends: it is counted out and the run's fetchability decided in one critical
+        section, so that of two collections that end together the later one sees the earlier one gone. The last one to
+        end decides (`fetch.py`): the run is fetchable only when that one collected, no cell began or ended since the
+        cells' generation it noted before its quiesce, none runs, and no other collection runs."""
         with self._fetch_lock:
-            self._collected = generation == self._exec_generation and not self._execs and self._collections == 1
+            self._collections -= 1
+            self._collected = (
+                collected and generation == self._exec_generation and not self._execs and self._collections == 0
+            )
 
     def fetch(self, path: str, base: str | Path) -> Path | None:
         """One file the agent left under /tmp, or under /work outside /work/output, copied to `base` after the
@@ -1304,13 +1309,17 @@ class ApptainerSandbox:
     def _fetch_copy(
         self, place: str, rel: str, dst: Path, accepted: Callable[[], None], made: Callable[[int, int], None]
     ) -> bool:
-        """`fetch`'s copy of one file: /tmp with copyout's rules as the run's other trees of the harness's own (no mode
-        given back), /work as the collection copies it (`restore_locked`): out of the image through the collection's own
-        execs of it (`collect.Collection.image_host`), into its staging directory, then placed at `dst` as a file
-        created anew (`fetch.place`), never moved over what another put there."""
+        """`fetch`'s copy of one file: /tmp and /work are both the agent's own trees, written as the driver's uid, so
+        each is copied as the collection copies /work (`restore_locked`: the owner's read bit given back to what the
+        agent locked, as Docker's helper, which runs as root, reads it; Docker asks for it under both too). /tmp is
+        the run's `tmp/` on the host; /work out of the image through the collection's own execs of it
+        (`collect.Collection.image_host`), into its staging directory, then placed at `dst` as a file created anew
+        (`fetch.place`), never moved over what another put there."""
         if place == FETCH.TMP:
             cap = self.s.limits.tmp_bytes
-            return FETCH.copy_one(self.node, self.dir / "tmp", rel, dst, accepted=accepted, made=made, max_bytes=cap)
+            return FETCH.copy_one(
+                self.node, self.dir / "tmp", rel, dst, accepted=accepted, made=made, max_bytes=cap, restore_locked=True
+            )
         cap = self.s.limits.work_disk_bytes
         if self.work_image:
             with self.collection.image_host() as (host, staging):  # the collection's own execs of the image

@@ -58,6 +58,8 @@ The executor is the study's own code, not a member, but the example hides its mi
 2. Call `record.write(request.run_dir)`. Without it, `run` reports the attempts as done and exits 0, and `check` refuses the batch because it holds no record.
 3. Return the record.
 
+A failure is told to the core by what is raised or returned. An exception from the executor or from a tool that is not an `InfraError` is a harness defect: the attempt is set aside, its run goes back to pending, and three of one kind on a model stop that model's dispatch until the line its hold names is written in `out/release.txt` (study guide, section 4). A tool returns `ToolOutput(text, is_error=True)`, an error result of class `ToolError`, for a failure the model should see; it never raises one.
+
 The core builds the backend; an executor never builds one. `request.backend.use(script)` is needed only to script something other than the stub's default reply, a single text turn, `"done"`, which ends the run. The example calls it because it plays a different script for each run.
 
 ## 2. Configuration files
@@ -110,7 +112,7 @@ Unknown keys are refused in every table below, with the known keys listed (`Sect
 | `[agent] malformed_policy` | Optional | `"report"` | `"report"` or `"end"`. |
 | `[agent] ceiling_s` or `ceiling_factor` | Optional, at most one | `3.0 * time_cap_s` | Whole-time ceiling, never below `time_cap_s`. |
 | `[agent] tool_server_call_bound_s`, `code_cell_bound_s`, `model_request_bound_s` | Optional | none, and left out of the record | Positive seconds. |
-| `[scheduler]` | Optional table | every default below | `harness_stop` is not readable from TOML. |
+| `[scheduler]` | Optional table | every default below | `harness_stop` is not readable from TOML: its limits are the defaults (three harness errors of one kind on a model within six hours stop that model), and its release file is `out/release.txt`, which the stop's hold names with the line to write in it. |
 | `[scheduler] max_attempts`, `workers` | Optional | `3`, `1` | |
 | `[scheduler] retry_delay_s`, `poll_interval_s` | Optional | `60.0`, `1.0` | The example sets `retry_delay_s = 0`; a set-aside run waits `retry_delay_s` before its next attempt. |
 | `[scheduler] unit_fail_threshold`, `unit_pause_s` | Optional | `3`, `300.0` | |

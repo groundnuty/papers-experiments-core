@@ -33,6 +33,9 @@ used once (`release.take_listed`). A bare name, the form before serials, or anot
 said once with the line that would end the stop in force (`release.say_refused`); a name with no stop in force is left
 alone. A stop recorded before serials is given one at the start (`reconcile`), in a transaction with its event, before
 anything can end it. A record that cannot be read stops everything: the gate fails closed.
+
+A study's pipeline gives the stops the release file `out/release.txt` unless the campaign names one (`campaign.toml`
+cannot, #587), and a hold names a file in the store's own directory by its name there (`HarnessStops._where`).
 """
 
 import datetime as dt
@@ -178,6 +181,21 @@ class HarnessStops:
         state = self.load()
         return frozenset(state["models"]), state["all"] is not None or bool(state.get("unreadable"))
 
+    def _where(self) -> str | None:
+        """How a hold names the release file; None without one. A file directly in the store's own directory (`out/` of
+        a study) is named by its name alone; a file anywhere else, a subdirectory of it included, only generally, since
+        the store, which may be published, must not carry a path of this host."""
+        path = self.cfg.release_file
+        if path is None:
+            return None
+        try:
+            here, file = Path(self.store.path).resolve().parent, path.resolve()
+        except (OSError, RuntimeError):  # a path that cannot be resolved is named only generally
+            return WHERE
+        if file.parent != here:
+            return WHERE
+        return f"{WHERE}, {file.name} in the campaign's output directory"
+
     def hold_reasons(self) -> tuple[dict[str, str], str | None]:
         """Return the sentence of each model's stop, and of the all-stop (None when it is not in force), each naming
         its serial and, with a release file, the line that ends it. An unreadable record stops all."""
@@ -185,7 +203,7 @@ class HarnessStops:
         said = "dispatch of every model is stopped by harness errors"
         if state.get("unreadable"):
             return {}, said
-        where = None if self.cfg.release_file is None else WHERE
+        where = self._where()
         models = {
             m: f"dispatch of {m} is stopped by harness errors{release.told(m, release.serial_of(s), where)}"
             for m, s in state["models"].items()

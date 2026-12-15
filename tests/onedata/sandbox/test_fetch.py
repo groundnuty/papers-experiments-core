@@ -9,12 +9,15 @@ it, as this user, pinning the process as it does as root.
 import hashlib
 import json
 import os
+import stat
 import sys
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
-from locked_work import needs_unprivileged
+from concurrent_collections import WAIT_S, Parked, decide_together
+from locked_work import as_root, lock, locked_afterwards, needs_unprivileged
 from sandbox_support import TOKEN, after_first, around_run, fail_copies, is_copy, is_listing, make_spec, start_options
 
 from expcore.errors import InfraError
@@ -259,6 +262,78 @@ def test_what_cannot_be_copied_safely_is_none_and_recorded_with_why_and_nothing_
         assert outcome(base) == f"refused:{what}"
         assert sorted(p.name for p in base.iterdir()) == [FETCH.RECORD]  # nothing copied, no directory made
         assert SECRET not in (base / FETCH.RECORD).read_text(encoding="utf-8")
+        assert sbx.keep_evidence is False
+    finally:
+        sbx.stop()
+
+
+@pytest.fixture
+def unlocked_afterwards(tmp_path):
+    yield from locked_afterwards(lambda: tmp_path)
+
+
+def _agent_locks(tmp: Path, what: str) -> Path:
+    """What the agent, which owns everything under its /tmp, can do: leave the file `notes/result.json` with every bit
+    cleared (`what` = "file"), or its directory `notes` cleared (`what` = "directory"), or the file cleared with a
+    second name `notes/other.json` (`what` = "linked": a mode belongs to the inode, which the other name holds too).
+    Returns the file."""
+    notes = tmp / "notes"
+    notes.mkdir()
+    result = notes / "result.json"
+    result.write_bytes(CONTENT)
+    if what == "linked":
+        os.link(result, notes / "other.json")
+    lock(notes if what == "directory" else result)
+    return result
+
+
+@needs_unprivileged
+@pytest.mark.parametrize("what", ["file", "directory"])
+def test_a_file_the_agent_locked_under_tmp_is_copied_as_the_agent_s_own_tree(
+    world, proc, tmp_path, unlocked_afterwards, what
+):
+    """/tmp is the agent's tree as /work is: a file or directory it locked (its owner's bits cleared) is asked to be
+    restored (`restore_locked`), so a helper that owns it gives the read bit back and the file is copied. (Docker's
+    helper is root and reads it whatever the mode; this one runs as the test's own uid, which can read it only once
+    restored, so the request is what the copy shows.)"""
+    sbx = collected(world)
+    try:
+        _agent_locks(agent_tmp(world, sbx, proc), what)
+        base = tmp_path / "fetched"
+        got = sbx.fetch("/tmp/notes/result.json", base)
+        assert got == base / "tmp" / "notes" / "result.json"
+        assert got.read_bytes() == CONTENT
+        assert records(base) == [
+            {
+                "path": "/tmp/notes/result.json",
+                "outcome": "copied",
+                "bytes": len(CONTENT),
+                "sha256": hashlib.sha256(CONTENT).hexdigest(),
+            }
+        ]
+    finally:
+        sbx.stop()
+
+
+@needs_unprivileged
+def test_a_locked_file_with_another_link_under_tmp_is_refused_as_unreadable_as_under_work_and_stays_locked(
+    world, proc, tmp_path, monkeypatch, unlocked_afterwards
+):
+    """The helper, as root on Docker, reads a locked file whatever the mode; but a mode belongs to the inode, which
+    another name may hold outside the tree, so a file the agent locked that has another link is listed as unreadable
+    wherever the request restores (`copyhelper.readable`), root included. /tmp is asked to restore as /work is, so it
+    is refused as an entry that cannot be read, as on Apptainer and as under /work, never as a link out of the output;
+    nothing is copied and the file is left as the agent made it."""
+    sbx = collected(world)
+    try:
+        locked = _agent_locks(agent_tmp(world, sbx, proc), "linked")
+        source = copyout._helper_source()
+        monkeypatch.setattr(copyout, "_helper_source", lambda: as_root(source))
+        base = tmp_path / "fetched"
+        assert sbx.fetch("/tmp/notes/result.json", base) is None
+        assert outcome(base) == f"refused:{copyout.UNREADABLE}"
+        assert sorted(p.name for p in base.iterdir()) == [FETCH.RECORD]  # nothing copied, no directory made
+        assert stat.S_IMODE(locked.stat().st_mode) == 0
         assert sbx.keep_evidence is False
     finally:
         sbx.stop()
@@ -702,25 +777,81 @@ def test_a_cell_that_runs_after_the_quiesce_and_ends_before_the_collection_voids
 
 def test_a_collection_that_ends_while_another_runs_leaves_a_fetch_refused_until_the_last_ends(world, proc, tmp_path):
     """Two collections at once: the one that ends first never makes the run fetchable while the other still runs;
-    the last one to end does."""
+    the last one to end does. The slow one runs on its own thread, held after its copy, while the quick one begins and
+    ends on this one."""
     sbx = start(world)
     try:
         (agent_tmp(world, sbx, proc) / "result.json").write_bytes(CONTENT)
-        copy_out = sbx._collect
-        seen: list[object] = []
+        park = Parked(1)
+        sbx._collect = park.around(sbx._collect)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            try:
+                slow = pool.submit(sbx.collect, tmp_path / "slow-evidence", ["output"])
+                park.wait_for(0)
+                sbx.collect(tmp_path / "quick-evidence", outputs=["output"])  # begins and ends while the slow one runs
+                assert sbx.fetch("/tmp/result.json", tmp_path / "during") is None
+                assert outcome(tmp_path / "during") == f"refused:{FETCH.NOT_COLLECTED}"
+            finally:
+                park.release()
+            slow.result(timeout=WAIT_S)
+        base = tmp_path / "fetched"
+        assert sbx.fetch("/tmp/result.json", base) == base / "tmp" / "result.json"
+    finally:
+        sbx.stop()
 
-        def overlapped(dest, outputs):
-            result = copy_out(dest, outputs)
-            if not seen:
-                seen.append("outer")
-                sbx.collect(tmp_path / "inner-evidence", outputs=["output"])  # begins and ends while this one runs
-                seen.append(sbx.fetch("/tmp/result.json", tmp_path / "during"))
-            return result
 
-        sbx._collect = overlapped
-        sbx.collect(tmp_path / "evidence", outputs=["output"])
-        assert seen == ["outer", None]
-        assert outcome(tmp_path / "during") == f"refused:{FETCH.NOT_COLLECTED}"
+def test_two_collections_that_decide_before_either_ends_its_count_leave_the_run_fetchable(world, proc, tmp_path):
+    """The last of two collections to end makes the run fetchable however they interleave. Here both have copied and
+    both end at once, and each takes its decision on the run while the other is still counted: a decision made apart
+    from the count of collections under way leaves both seeing two, and nothing fetchable, though the last one to end
+    is the one that decides (`fetch.py`)."""
+    sbx = start(world)
+    try:
+        (agent_tmp(world, sbx, proc) / "result.json").write_bytes(CONTENT)
+        park = Parked(2)
+        sbx._collect = park.around(sbx._collect)
+        gate = decide_together(sbx)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            try:
+                first = pool.submit(sbx.collect, tmp_path / "first-evidence", ["output"])
+                park.wait_for(0)
+                second = pool.submit(sbx.collect, tmp_path / "second-evidence", ["output"])
+                park.wait_for(1)
+            finally:
+                park.release()  # both go on to end
+            try:
+                first.result(timeout=WAIT_S)
+                second.result(timeout=WAIT_S)
+            finally:
+                gate.abort()
+        base = tmp_path / "fetched"
+        assert sbx.fetch("/tmp/result.json", base) == base / "tmp" / "result.json"
+    finally:
+        sbx.stop()
+
+
+def test_a_collection_that_fails_last_leaves_a_fetch_refused_and_the_count_of_collections_right(world, proc, tmp_path):
+    """A collection that ends by failing, last, leaves the run unfetchable even though the other, which ended while it
+    ran, succeeded; each collection is counted out once, whatever way it ends, so a collection alone afterwards makes
+    the run fetchable again."""
+    sbx = start(world)
+    try:
+        (agent_tmp(world, sbx, proc) / "result.json").write_bytes(CONTENT)
+        park = Parked(1, then_raise=SandboxError("the copy failed"))
+        sbx._collect = park.around(sbx._collect)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            try:
+                failing = pool.submit(sbx.collect, tmp_path / "failing-evidence", ["output"])
+                park.wait_for(0)
+                sbx.collect(tmp_path / "quick-evidence", outputs=["output"])
+            finally:
+                park.release()
+            with pytest.raises(SandboxError, match="the copy failed"):
+                failing.result(timeout=WAIT_S)
+        assert sbx._collections == 0
+        assert sbx.fetch("/tmp/result.json", tmp_path / "after-failure") is None
+        assert outcome(tmp_path / "after-failure") == f"refused:{FETCH.NOT_COLLECTED}"
+        sbx.collect(tmp_path / "alone-evidence", outputs=["output"])
         base = tmp_path / "fetched"
         assert sbx.fetch("/tmp/result.json", base) == base / "tmp" / "result.json"
     finally:
