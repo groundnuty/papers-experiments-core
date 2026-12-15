@@ -4,8 +4,11 @@ the cell processes, the run to the cap and the kills sent, for the deadline thro
 A real process in uninterruptible sleep cannot be made in a test: the escalation is driven by a fake process tracker,
 and through the sandbox by the fake host's processes that ignore every signal (`FakeHost.unkillable`)."""
 
+import sys
 import threading
 import time
+import traceback
+from collections.abc import Callable
 
 from expcore_onedata.sandbox import cells, deadline
 from expcore_onedata.sandbox.hostops import CmdResult
@@ -164,15 +167,38 @@ def killed_pids(world) -> set[int]:
     return {int(p) for argv in world.host.sudo_commands if argv[:3] == ["kill", "-s", "KILL"] for p in argv[3:]}
 
 
-def stopped_step(record: dict, within_s: float = 60.0) -> dict:
+def thread_stacks() -> str:
+    """Where every live thread is now (`sys._current_frames`), for a wait that ran out: a stop that did not finish says
+    what it is waiting on."""
+    names = {thread.ident: thread.name for thread in threading.enumerate()}
+    return "\n".join(
+        f"--- thread {names.get(ident, '?')} ({ident})\n{''.join(traceback.format_stack(frame))}"
+        for ident, frame in sys._current_frames().items()
+    )
+
+
+def stopped_step(record: dict | Callable[[], dict], within_s: float = 60.0) -> dict:
     """The `stopped` step of a deadline that ordered the sandbox's stop: the stop runs in the timer's thread once the
     outcome is recorded, so it may still be under way when the cell returns. The wait returns as soon as the step is
-    there; its bound is only for a loaded runner, where 10 s was not always enough (the O72 test failed so on Python
-    3.12 three times, never on a stop that did not happen)."""
-    deadline_at = time.monotonic() + within_s
-    while time.monotonic() < deadline_at:
-        found = [s for s in record["steps"] if s["step"] == "stopped"]
+    there; its bound is only for a loaded runner.
+
+    `record` is the runner's own record of the deadline (`result.kill["deadline"]`), which the stop's thread appends its
+    step to, or a function that reads the record again each time it is asked, such as a read of the sandbox's
+    `metadata()["cell_deadlines"]`. A record taken from `metadata()` once is a copy made at that moment: the step of a
+    stop that ended after it is never in it, and no wait can bring it there (the O72 test failed so on Python 3.12, four
+    times, after waits of 10 s and then 60 s).
+
+    When the wait runs out, the failure holds the steps of the last record read and every thread's stack."""
+    deadline_at, poll_s = time.monotonic() + within_s, 0.05 if callable(record) else 0.01
+    while True:
+        current = record() if callable(record) else record
+        found = [s for s in current["steps"] if s["step"] == "stopped"]
         if found:
             return found[-1]
-        time.sleep(0.01)
-    raise AssertionError("the sandbox's stop did not finish")
+        if time.monotonic() >= deadline_at:
+            break
+        time.sleep(poll_s)
+    raise AssertionError(
+        f"the sandbox's stop did not finish within {within_s} s; the deadline's steps were "
+        f"{[s['step'] for s in current['steps']]}, and the threads:\n{thread_stacks()}"
+    )
