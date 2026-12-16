@@ -4,6 +4,7 @@ import json
 import logging
 import os
 import re
+from pathlib import Path
 
 import pytest
 from campaign_support import LATER, planned_store, run_one
@@ -68,7 +69,7 @@ def test_c13_each_stop_is_given_a_serial_shown_in_its_event_its_hold_and_the_sta
     models, every = stops.hold_reasons()
     assert models["m1"] == (
         f"dispatch of m1 is stopped by harness errors (stop {serial}; to end it, write the line 'm1 {serial}' in "
-        "the harness stop's release file)"
+        "the harness stop's release file, release in the campaign's output directory)"
     )
     assert every is None
     fail(store, stops, "m2", 0)
@@ -77,6 +78,35 @@ def test_c13_each_stop_is_given_a_serial_shown_in_its_event_its_hold_and_the_sta
     assert every_serial.split(".")[0] == str(int(serial.split(".")[0]) + 1)
     assert f"write the line 'ALL {every_serial}'" in stops.hold_reasons()[1]
     assert f"(stop {every_serial})" in store.q("SELECT detail FROM events WHERE kind='harness_error_stop_all'")[0][0]
+
+
+def test_a_release_file_outside_the_stores_directory_is_named_without_its_path(tmp_path):
+    """#587: the hold names a file in the store's own directory by its name there; a file elsewhere only generally,
+    since the store, which may be published, carries no path of the host that wrote it."""
+    store, _, _ = setup(tmp_path / "out")
+    elsewhere = tmp_path / "private" / "lines.txt"
+    stops = HarnessStops(store, HarnessStopConfig(release_file=elsewhere))
+    serial = stop_m1(store, stops)
+    said = stops.hold_reasons()[0]["m1"]
+    assert said == (
+        f"dispatch of m1 is stopped by harness errors (stop {serial}; to end it, write the line 'm1 {serial}' in "
+        "the harness stop's release file)"
+    )
+    assert str(tmp_path) not in said
+    assert "lines.txt" not in said
+
+
+def test_a_release_file_in_a_subdirectory_of_the_stores_directory_is_named_without_its_path(tmp_path):
+    """#587: only a file directly in the store's directory is named, by its name alone; one in a subdirectory of it
+    would carry that directory's names, so it is named only generally."""
+    store, _, _ = setup(tmp_path / "out")
+    nested = Path(store.path).parent / "private" / "host-a" / "lines.txt"
+    stops = HarnessStops(store, HarnessStopConfig(release_file=nested))
+    serial = stop_m1(store, stops)
+    said = stops.hold_reasons()[0]["m1"]
+    assert said.endswith(f"write the line 'm1 {serial}' in the harness stop's release file)")
+    assert "host-a" not in said
+    assert "lines.txt" not in said
 
 
 def test_c13_without_a_release_file_the_hold_names_its_serial_and_no_line(tmp_path):
