@@ -10,15 +10,16 @@ ever followed, on the way to an output or in it, and nothing is resolved by path
 NUL, as `find -printf '%y %n %D:%i %s %d %f\\0'` writes it; it does not descend into a directory of another file system,
 nor into one whose path from the root is already longer than `max_path_bytes` (everything below it would be refused).
 An entry the agent locked (it owns everything under `/work` and can clear the owner's bits of a file or directory) is
-not left to fail the run's collection, when the request sets `restore_locked` (only the collection of the agent's
-`/work` does: the copy of a file of the harness's own never restores anything). Where the helper's own uid owns a
-file or directory that lacks the owner's read bit (a directory also its search bit) it gives that bit back, nothing
-else, through a descriptor of the entry opened without following a link and checked against what was listed, on the
-listed file system only, and never to a file with another link (a mode belongs to the inode, which another name may
-hold outside the listed tree): such a locked file is listed as kind `x` on every backend, root included, so that Docker
-and Apptainer give the same outcome. An entry the helper cannot read, its root included, is listed as kind `x` and not
-descended into: the caller refuses it as the agent's own unreadable output (O71). The copy then finds every listed
-object readable. As root, the helper otherwise reads whatever the modes say and changes none.
+not left to fail the run's collection, when the request sets `restore_locked` (only a copy of the agent's own trees
+does, its `/work` and its `/tmp`, on both backends: the copy of a file of the harness's own never restores anything).
+Where the helper's own uid owns a file or directory that lacks the owner's read bit (a directory also its
+search bit) it gives that bit back, nothing else, through a descriptor of the entry opened without following a link and
+checked against what was listed, on the listed file system only, and never to a file with another link (a mode belongs
+to the inode, which another name may hold outside the listed tree): such a locked file is listed as kind `x` on every
+backend, root included, so that Docker and Apptainer give the same outcome. An entry the helper cannot read, its root
+included, is listed as kind `x` and not descended into: the caller refuses it as the agent's own unreadable output
+(O71). The copy then finds every listed object readable. As root, the helper otherwise reads whatever the modes say and
+changes none.
 
 `copy`: one output, from `root` through the names `parts`, to the new path `dest`. Every directory on the way and every
 entry copied must be the object the listing showed: its device, inode, kind and size are compared with `ancestors`
@@ -138,15 +139,15 @@ def write(out, info, depth, name, kind=None):
 
 def readable(directory, name, info, device, restoring):
     """Whether the helper can read the file or directory `name` of `directory` (the root's path, `directory` None),
-    which `info` describes. With `restoring` (the agent's own `/work`), a file the agent locked (no owner read bit) that
-    has another link is unreadable here whoever runs the helper, root included: a mode change belongs to the inode,
-    which another name may hold outside the tree, so it is never given back, and root's reading it is not a reason to
-    treat it differently from the unprivileged helper (the same outcome on every backend). An entry the helper's own
-    uid owns that lacks the owner's read bit (a directory's search bit too) otherwise first gets it back (`restore`).
-    Anything but a file or a directory, an entry of another file system and every other entry as root are not this
-    function's to judge: True. An entry of another uid is not the helper's to change: a file is tried; a directory is
-    judged by the open that follows (one that opens but cannot be searched is not covered: no agent can make an entry
-    of another uid)."""
+    which `info` describes. With `restoring` (the agent's own `/work` or `/tmp`), a file the agent locked (no owner
+    read bit) that has another link is unreadable here whoever runs the helper, root included: a mode change belongs
+    to the inode, which another name may hold outside the tree, so it is never given back, and root's reading it is
+    not a reason to treat it differently from the unprivileged helper (the same outcome on every backend). An entry
+    the helper's own uid owns that lacks the owner's read bit (a directory's search bit too) otherwise first gets it
+    back (`restore`). Anything but a file or a directory, an entry of another file system and every other entry as
+    root are not this function's to judge: True. An entry of another uid is not the helper's to change: a file is
+    tried; a directory is judged by the open that follows (one that opens but cannot be searched is not covered: no
+    agent can make an entry of another uid)."""
     bits = OWNER_BITS.get(stat.S_IFMT(info.st_mode))
     if bits is None or info.st_dev != device:
         return True
