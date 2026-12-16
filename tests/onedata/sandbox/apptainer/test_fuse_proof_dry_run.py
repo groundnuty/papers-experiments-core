@@ -84,7 +84,7 @@ def test_o97_a_check_whose_facts_are_missing_is_a_problem_never_a_pass():
 def test_o97_the_target_is_a_space_whose_holder_is_not_its_own_local_provider_in_a_file_of_several_spaces(
     tmp_path, monkeypatch
 ):
-    """O97 (H2 on Helios, 21 Nov): the live world picks its target from each `[[spaces]]` entry's own support set; a
+    """O97 (H2 on site 2, 21 Nov): the live world picks its target from each `[[spaces]]` entry's own support set; a
     file of several spaces refuses `config.support`, so the one-space form's accessor is never used for it."""
     from fuse_proof_world import pick_space
 
@@ -187,7 +187,7 @@ def test_o97_the_control_condition_never_reads_the_owner_only_file():
 
 
 def test_o97_the_live_study_passes_the_campaigns_deferral_checks_at_its_start(tmp_path, monkeypatch):
-    """O97 (before H3 on Helios): the minimal study as the driver writes it live, beside a platform file that heals
+    """O97 (before H3 on site 2): the minimal study as the driver writes it live, beside a platform file that heals
     every link over several spaces, is held to the platform's own deferral as the scheduler holds it at its start
     (`Scheduler._check_deferral`, with the core's own `platform_deferrals`, the platform's health check and run
     admission): the driver's `max_defer_s` covers what the platform declares, so the campaign is not refused at its
@@ -246,7 +246,7 @@ def test_o97_the_live_study_passes_the_campaigns_deferral_checks_at_its_start(tm
 
 
 def test_o97_the_live_world_makes_the_sandboxes_work_root_as_the_worker_does(tmp_path):
-    """O97 (H3 try 1 on Helios): a sandbox refuses a start without its work root, and the driver starts its control and
+    """O97 (H3 try 1 on site 2): a sandbox refuses a start without its work root, and the driver starts its control and
     negative sandboxes itself, so it makes the root first, 0700, as the HPC worker does; an existing root is kept."""
     import stat
 

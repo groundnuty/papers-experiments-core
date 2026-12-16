@@ -1996,7 +1996,7 @@ worker's among them), as the end-to-end test's key check does, and sweeps it as 
 
 ## The elastic fleet's worker (`fleetworker.py`, `fleetidentity.py`)
 
-Step 6 of #462, the Helios-only path of the elastic fleet wired end to end. Nothing of it has run live.
+Step 6 of #462, the single-site path of the elastic fleet wired end to end. Nothing of it has run live.
 
 - **Launch** (`fleetworker.py launch --fleet F --member fed-k --settings S --federation LABEL --channel DIR --job-end
   EPOCH`, on the site's login node; the controller runs it as the first half of a join, and a join waits when it fails).

@@ -7,7 +7,7 @@ agent job, with the federation up and its relay serving:
 
 `PLATFORM_TOML` is the federation's own platform file, as `up` rendered it: a sanctioned `[faults]` of the hpc backend,
 `[principals.data_path]`, `[sandbox]` with its Apptainer pins and a mount level, and a space whose data provider is not
-the agent's local one (the target). The plan is `e2e/fuse-abort-helios-proof-plan.private.md`, and the pass list is
+the agent's local one (the target). The plan is private (in `e2e/`, not in the repository), and the pass list is
 `tests/support/fuse_proof.py` (P1 to P12). In order:
 
 1. **Seed** through the platform: a directory, two files written through the target alone (the local provider holds
